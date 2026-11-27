@@ -23,7 +23,16 @@ Every option has a default, so the entry above is enough to start. [Configure th
 
 ## Install the bot (optional)
 
-Publishing needs no separate bot. Whenever proposals are waiting, the plugin tells the agent they have no pull request yet, and the agent opens them — you approve by merging. You need the bot on your `PATH` only when you want to retry a stuck proposal from a terminal, or run a watcher that keeps publishing in the background.
+Publishing needs no separate bot. Whenever proposals are waiting, the plugin tells the agent they have no pull request yet, and the agent opens them — you approve by merging.
+
+The bot is needed on your `PATH` only for these optional workflows:
+
+- retrying a stuck proposal from a terminal;
+- running a watcher that keeps publishing in the background.
+
+Before using either bot workflow, install the bot in one of these two ways.
+
+### Recommended: use the current version with `npx`
 
 The recommended form needs no installation and is always current:
 
@@ -31,11 +40,15 @@ The recommended form needs no installation and is always current:
 npx -p @chncaesar/opencode-plugin-memory@latest opencode-memory-bot once
 ```
 
+### Alternative: install the bot globally
+
 If you would rather have the bot permanently on your `PATH`, install it globally — but **keep its version equal to the plugin's**:
 
 ```bash
 npm install -g @chncaesar/opencode-plugin-memory@latest
 ```
+
+### Keep the bot and plugin versions aligned
 
 The version matters. The bot locates a project's pending proposals through the same isolated project store the plugin uses. An older bot still looks for proposals inside your project folder, so it reports that nothing is staged while your proposals sit unseen — they never become pull requests. After upgrading the plugin, upgrade the bot too, or use the `npx` form above so the two can never drift apart.
 

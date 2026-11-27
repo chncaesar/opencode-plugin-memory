@@ -1,0 +1,159 @@
+{
+  "schemaVersion": 1,
+  "documents": [
+    {
+      "path": "AGENTS.md",
+      "role": "other",
+      "language": "en"
+    },
+    {
+      "path": "DESIGN.md",
+      "role": "other",
+      "language": "en"
+    },
+    {
+      "path": "README.md",
+      "role": "readme",
+      "language": "en"
+    },
+    {
+      "path": "README.zh-CN.md",
+      "role": "readme",
+      "language": "zh"
+    },
+    {
+      "path": "docs/audit.md",
+      "role": "manual",
+      "language": "en"
+    },
+    {
+      "path": "docs/before-you-begin.md",
+      "role": "manual",
+      "language": "en"
+    },
+    {
+      "path": "docs/configure.md",
+      "role": "manual",
+      "language": "en"
+    },
+    {
+      "path": "docs/daily-use.md",
+      "role": "manual",
+      "language": "en"
+    },
+    {
+      "path": "docs/further-reading.md",
+      "role": "manual",
+      "language": "en"
+    },
+    {
+      "path": "docs/getting-started.md",
+      "role": "manual",
+      "language": "en"
+    },
+    {
+      "path": "docs/global-store.md",
+      "role": "manual",
+      "language": "en"
+    },
+    {
+      "path": "docs/index.md",
+      "role": "manual",
+      "language": "en"
+    },
+    {
+      "path": "docs/install.md",
+      "role": "manual",
+      "language": "en"
+    },
+    {
+      "path": "docs/later-sessions.md",
+      "role": "manual",
+      "language": "en"
+    },
+    {
+      "path": "docs/maintenance.md",
+      "role": "manual",
+      "language": "en"
+    },
+    {
+      "path": "docs/propose.md",
+      "role": "manual",
+      "language": "en"
+    },
+    {
+      "path": "docs/publish.md",
+      "role": "manual",
+      "language": "en"
+    },
+    {
+      "path": "docs/reference.md",
+      "role": "manual",
+      "language": "en"
+    },
+    {
+      "path": "docs/rule-becomes-feature.md",
+      "role": "manual",
+      "language": "en"
+    },
+    {
+      "path": "docs/troubleshooting.md",
+      "role": "manual",
+      "language": "en"
+    },
+    {
+      "path": "docs/update-retire.md",
+      "role": "manual",
+      "language": "en"
+    },
+    {
+      "path": "docs/where-information-lives.md",
+      "role": "manual",
+      "language": "en"
+    }
+  ],
+  "terms": [
+    {
+      "canonical": "active",
+      "variants": [
+        "live"
+      ]
+    },
+    {
+      "canonical": "background audit",
+      "variants": [
+        "semantic audit"
+      ]
+    },
+    {
+      "canonical": "publish",
+      "variants": [
+        "sync"
+      ]
+    },
+    {
+      "canonical": "publish failure",
+      "variants": [
+        "sync failure"
+      ]
+    },
+    {
+      "canonical": "pull request",
+      "variants": [
+        "PR"
+      ]
+    },
+    {
+      "canonical": "retired",
+      "variants": [
+        "archived"
+      ]
+    },
+    {
+      "canonical": "staging",
+      "variants": [
+        "drop folder"
+      ]
+    }
+  ]
+}
