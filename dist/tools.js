@@ -5,6 +5,7 @@ import { detectSecrets } from "./secret.js";
 import { processStagingOnce } from "./bot.js";
 import { describeAuditStatus } from "./audit.js";
 import { describePublishStatus } from "./publishState.js";
+import { readMemories } from "./readMemory.js";
 import { availableStores, globalProblemToolMessage, projectProblemToolMessage, resolveStores, StoreAccessError, usableProjectStore, withStoreAccess, } from "./stores.js";
 // Use the zod instance bundled with @opencode-ai/plugin to avoid version conflicts
 const z = tool.schema;
@@ -401,72 +402,13 @@ Returns full bodies of active memories from both stores, plus your own staged pr
         },
         async execute({ query, include_retired }, context) {
             const stores = await resolve(context.directory);
-            return withProjectLease(stores, async () => {
-                const q = query?.toLowerCase();
-                const matches = (m) => !q ||
-                    m.id.toLowerCase().includes(q) ||
-                    m.title.toLowerCase().includes(q) ||
-                    m.body.toLowerCase().includes(q) ||
-                    (m.tags ?? []).some((t) => t.toLowerCase().includes(q));
-                const sections = [];
-                let totalActive = 0;
-                let totalStaged = 0;
-                for (const store of availableStores(stores)) {
-                    const label = store.scope === "global" ? "Global" : "Project";
-                    const active = (await listActiveMemories(store.root)).filter(matches);
-                    const staged = (await listStagedProposals(store.root)).filter(matches);
-                    const retired = include_retired ? (await listRetiredMemories(store.root)).filter(matches) : [];
-                    totalActive += active.length;
-                    totalStaged += staged.length;
-                    if (active.length === 0 && staged.length === 0 && retired.length === 0)
-                        continue;
-                    const lines = [`## ${label} store`, ""];
-                    lines.push(`Active memories (${active.length}):`, "");
-                    for (const m of active)
-                        lines.push(...formatMemory(m));
-                    lines.push(`Pending proposals — not yet merged (${staged.length}):`, "");
-                    for (const m of staged) {
-                        const kind = m.intent === "retire" ? "retire" : "propose";
-                        lines.push(`### [${m.id}] ${m.title} (${kind})`);
-                        if (m.intent === "retire")
-                            lines.push(`Retirement proposal (reason: ${m.retiredReason ?? "stale"}) — no body.`);
-                        else if (m.body)
-                            lines.push(m.body);
-                        lines.push("");
-                    }
-                    if (include_retired) {
-                        lines.push(`Retired memories (${retired.length}):`, "");
-                        for (const m of retired) {
-                            const meta = [m.retiredAt ? `retired ${m.retiredAt}` : "", m.retiredReason ? `reason: ${m.retiredReason}` : "", m.supersededBy ? `superseded by ${m.supersededBy}` : ""].filter(Boolean);
-                            lines.push(`### [${m.id}] ${m.title}`);
-                            if (meta.length)
-                                lines.push(meta.join(" | "));
-                            lines.push(m.body, "");
-                        }
-                    }
-                    sections.push(lines.join("\n"));
-                }
-                const availabilityNotes = [];
-                if (!stores.global && stores.globalProblem !== "disabled") {
-                    availabilityNotes.push(`Global store: unavailable. ${globalProblemToolMessage(stores.globalProblem ?? "missing", stores.globalPath)}`);
-                }
-                if (stores.projectProblem) {
-                    availabilityNotes.push(`Project store: unavailable. ${projectUnavailable(stores)}`);
-                }
-                if (sections.length === 0) {
-                    const msg = query
-                        ? `No memories matching "${query}" in the available stores.`
-                        : "No active memories in the available stores. Use memory_propose to propose knowledge.";
-                    return { title: "Memory read", output: [msg, ...availabilityNotes].join("\n\n") };
-                }
-                const header = [];
-                for (const note of availabilityNotes)
-                    header.push(note, "");
-                return {
-                    title: `Memory read (${totalActive}${totalStaged ? ` + ${totalStaged} pending` : ""})`,
-                    output: [...header, ...sections].join("\n\n"),
-                };
+            const res = await readMemories(stores, {
+                ...(query !== undefined ? { query } : {}),
+                ...(include_retired !== undefined ? { includeRetired: include_retired } : {}),
+                includeStaged: true,
+                readOnly: false,
             });
+            return { title: res.title, output: res.output };
         },
     });
     // ── memory_review ─────────────────────────────────────────────────────────
@@ -615,14 +557,5 @@ Returns the opened PR URLs, grouped by store. Proposals whose push or PR step fa
         },
     });
     return { memory_propose, memory_update, memory_delete, memory_read, memory_review, memory_publish };
-}
-function formatMemory(m) {
-    const tags = m.tags && m.tags.length > 0 ? ` [${m.tags.join(", ")}]` : "";
-    const lines = [`### [${m.id}]${tags} ${m.title}`];
-    const meta = [m.approvedAt ? `approved ${m.approvedAt}` : ""].filter(Boolean);
-    if (meta.length)
-        lines.push(meta.join(" | "));
-    lines.push(m.body, "");
-    return lines;
 }
 //# sourceMappingURL=tools.js.map

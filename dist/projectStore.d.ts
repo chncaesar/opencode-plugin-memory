@@ -86,6 +86,12 @@ export type ProjectStoreOptions = {
     refreshIntervalMs?: number;
     /** Refresh now, ignoring the timing cache. */
     forceRefresh?: boolean;
+    /**
+     * Read local managed store state only without running remote Git fetches or
+     * initializing a missing worktree. Used by latency-sensitive hooks and
+     * read-only consumers that offload refreshes to a background process.
+     */
+    localOnly?: boolean;
     /** Git runner override (tests simulate failures). */
     git?: GitRun;
 };
@@ -133,6 +139,11 @@ export type GlobalStoreOptions = {
     refreshIntervalMs?: number;
     /** Refresh now, ignoring the timing cache. */
     forceRefresh?: boolean;
+    /**
+     * Resolve the local global store and its cross-process access descriptor
+     * without running remote Git fetches or fast-forward merges.
+     */
+    localOnly?: boolean;
     /** Git runner override (tests simulate failures). */
     git?: GitRun;
 };

@@ -18,6 +18,13 @@ const MEMORY_SYSTEM_INTRO = [
   "Default to GLOBAL: most durable knowledge — tool and API behaviour, infrastructure, preferences, review rules — holds everywhere. Use PROJECT only when the rule would be wrong, or pointless, in a different repository.",
 ].join("\n")
 
+const READ_ONLY_MEMORY_INTRO = [
+  "<!-- opencode-plugin-memory: read-only memory index (global + project) -->",
+  "",
+  "Below is the index of PR-approved active memories from two read-only stores: GLOBAL (personal durable knowledge shared across repositories) and PROJECT (knowledge specific to this repository).",
+  "Only IDs and titles are shown here. Whenever a title looks relevant to the current task, call the `memory_read` MCP tool (by `ids`, `query`, or `scope`) to load the full memory body before acting.",
+].join("\n")
+
 /**
  * Shown instead of a store's index when that store could not be read at all.
  * Deliberately says nothing about the underlying cause: a filesystem message in
@@ -155,6 +162,55 @@ export function buildSystemPrompt(input: PromptInput, maxChars: number, share: n
 }
 
 /**
+ * Build the read-only memory block injected into Antigravity sessions at
+ * `SessionStart`. Uses the exact same budget and project-share guarantees as
+ * `buildSystemPrompt`, omits OpenCode write instructions, and includes the
+ * active workspace path so `memory_read` calls can route project queries.
+ */
+export function buildReadOnlySystemPrompt(
+  input: PromptInput,
+  maxChars: number,
+  share: number,
+  opts: { workspacePath?: string } = {},
+): string {
+  const projectLines = input.project.unavailable ? [] : buildIndexLines(input.project.memories)
+  const globalAvailable = input.global !== undefined && !input.global.unavailable
+  const globalLines = globalAvailable ? buildIndexLines(input.global!.memories) : []
+
+  const reserve = Math.ceil(maxChars * (1 - share))
+  let globalPart: { text: string; used: number }
+  let projectBudget = maxChars
+
+  if (!input.global) {
+    globalPart = { text: input.globalNotice ?? "(not configured)", used: 0 }
+  } else if (input.global.unavailable) {
+    globalPart = { text: INDEX_UNAVAILABLE, used: 0 }
+  } else {
+    const globalBudget = Math.max(0, maxChars - Math.min(costOf(projectLines, projectLines.length), reserve))
+    globalPart = renderBody(input.global, globalLines, globalBudget)
+    projectBudget = Math.max(0, maxChars - globalPart.used)
+  }
+
+  const projectPart =
+    input.project.unavailable && input.projectNotice
+      ? { text: input.projectNotice, used: 0 }
+      : renderBody(input.project, projectLines, projectBudget)
+
+  const workspaceHint = opts.workspacePath
+    ? `When calling \`memory_read\` for project memories in this session, pass \`cwd: "${opts.workspacePath}"\`.`
+    : undefined
+
+  return [
+    READ_ONLY_MEMORY_INTRO,
+    ...(workspaceHint ? [workspaceHint] : []),
+    "Global memory index:",
+    globalPart.text,
+    "Project memory index (this repository):",
+    projectPart.text,
+  ].join("\n\n")
+}
+
+/**
  * Called once per prompt build with the entries that were skipped, so the host
  * can log them without putting a filesystem message in the prompt. The callback
  * must not throw; a failing reporter never fails the prompt.
@@ -256,4 +312,87 @@ export async function loadPromptBlock(
     ...(opts.legacyImportDeferred ? { legacyNotice: LEGACY_IMPORT_DEFERRED } : {}),
   }
   return buildSystemPrompt(input, maxChars, share)
+}
+
+function readOnlyGlobalNotice(problem: NonNullable<StoreSet["globalProblem"]>): string {
+  switch (problem) {
+    case "disabled":
+      return "Global memory is disabled in this session's configuration."
+    case "missing":
+      return "Global memory is not configured on this machine."
+    case "not-directory":
+      return "Global memory is unavailable this session (the configured path is not a folder)."
+    case "unreadable":
+      return "Global memory is unreadable this session."
+  }
+}
+
+function readOnlyProjectNotice(problem: NonNullable<StoreSet["projectProblem"]>): string {
+  switch (problem) {
+    case "unavailable":
+      return "Project memory is not ready yet for this repository (initializing or refreshing in the background)."
+    case "unproven":
+      return "Project memory is unavailable this session: the plugin-managed store could not be verified as this repository's."
+  }
+}
+
+/**
+ * Load the read-only memory index block for Antigravity `SessionStart`.
+ * Returns `null` when neither store has any active memories (or both are
+ * unavailable), so the hook can emit an empty JSON object `{}`.
+ */
+export async function loadReadOnlyPromptBlock(
+  stores: StoreSet,
+  maxChars: number,
+  share: number,
+  opts: { workspacePath?: string; onProblems?: IndexProblemReporter } = {},
+): Promise<string | null> {
+  const projectStore = usableProjectStore(stores)
+  let project: ScopeListing = { scope: "project", memories: [], omitted: 0, unavailable: true }
+  let projectBusy = false
+  if (projectStore) {
+    try {
+      project = await withStoreAccess(projectStore, () => readListing(projectStore, opts.onProblems))
+    } catch (err) {
+      if (err instanceof StoreAccessError) projectBusy = true
+    }
+  }
+
+  let global: ScopeListing | undefined
+  let globalBusy = false
+  if (stores.global) {
+    try {
+      global = await withStoreAccess(stores.global, () => readListing(stores.global!, opts.onProblems))
+    } catch (err) {
+      if (err instanceof StoreAccessError) {
+        globalBusy = true
+        global = { scope: "global", memories: [], omitted: 0, unavailable: true }
+      }
+    }
+  }
+
+  const hasGlobalMemories = global !== undefined && !global.unavailable && global.memories.length > 0
+  const hasProjectMemories = !project.unavailable && project.memories.length > 0
+  if (!hasGlobalMemories && !hasProjectMemories) return null
+
+  const globalNotice = stores.globalProblem
+    ? readOnlyGlobalNotice(stores.globalProblem)
+    : globalBusy
+      ? "Global memory is being refreshed right now, so the global index is unavailable at startup."
+      : undefined
+  const projectNotice = stores.projectProblem
+    ? readOnlyProjectNotice(stores.projectProblem)
+    : projectBusy
+      ? "Project memory is being refreshed right now, so the project index is unavailable at startup."
+      : undefined
+
+  const input: PromptInput = {
+    project,
+    ...(global ? { global } : {}),
+    ...(globalNotice ? { globalNotice } : {}),
+    ...(projectNotice ? { projectNotice } : {}),
+  }
+  return buildReadOnlySystemPrompt(input, maxChars, share, {
+    ...(opts.workspacePath ? { workspacePath: opts.workspacePath } : {}),
+  })
 }

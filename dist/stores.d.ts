@@ -70,9 +70,22 @@ export type DirProbe = (root: string) => Promise<"dir" | "missing" | "other">;
 export declare function resolveStores(projectDir: string, config: PluginConfig, opts?: {
     home?: string;
     probe?: DirProbe;
+    /** Read local state only without running remote Git fetches or creating worktrees. */
+    localOnly?: boolean;
     /** Internal test injection for the managed project store. */
     project?: ProjectStoreOptions;
     /** Internal test injection for the global store refresh. */
+    global?: GlobalStoreOptions;
+}): Promise<StoreSet>;
+/**
+ * Resolve only the global store (no project workspace available).
+ * Returns a `StoreSet` whose project store is marked unavailable so callers
+ * never fabricate a project store from an unrelated working directory.
+ */
+export declare function resolveGlobalOnlyStore(config: PluginConfig, opts?: {
+    home?: string;
+    probe?: DirProbe;
+    localOnly?: boolean;
     global?: GlobalStoreOptions;
 }): Promise<StoreSet>;
 /**

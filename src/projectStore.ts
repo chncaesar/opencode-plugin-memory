@@ -129,6 +129,12 @@ export type ProjectStoreOptions = {
   refreshIntervalMs?: number
   /** Refresh now, ignoring the timing cache. */
   forceRefresh?: boolean
+  /**
+   * Read local managed store state only without running remote Git fetches or
+   * initializing a missing worktree. Used by latency-sensitive hooks and
+   * read-only consumers that offload refreshes to a background process.
+   */
+  localOnly?: boolean
   /** Git runner override (tests simulate failures). */
   git?: GitRun
 }
@@ -231,6 +237,11 @@ export type GlobalStoreOptions = {
   refreshIntervalMs?: number
   /** Refresh now, ignoring the timing cache. */
   forceRefresh?: boolean
+  /**
+   * Resolve the local global store and its cross-process access descriptor
+   * without running remote Git fetches or fast-forward merges.
+   */
+  localOnly?: boolean
   /** Git runner override (tests simulate failures). */
   git?: GitRun
 }
@@ -290,6 +301,10 @@ export async function resolveProjectStore(
   const identity = commonDir ?? repository
 
   const paths = managedPaths(identity, base)
+  if (opts.localOnly) {
+    return inspectLocalManagedWorktree({ repository, identity, paths, git })
+  }
+
   const interval = opts.refreshIntervalMs ?? DEFAULT_REFRESH_INTERVAL_MS
   const key = paths.ownerDir
   const cached = cache.get(key)
@@ -377,6 +392,9 @@ export async function refreshGlobalStore(
     name: `global-${managedName(commonDir)}`,
     directRoot: canonicalRoot,
   }
+  if (opts.localOnly) {
+    return { root: globalRoot, access }
+  }
   const interval = opts.refreshIntervalMs ?? DEFAULT_REFRESH_INTERVAL_MS
   const key = `${access.base}:${access.name}`
   const cached = globalCache.get(key)
@@ -454,6 +472,55 @@ async function fastForwardGlobalClone(root: string, git: GitRun): Promise<string
   } catch (err) {
     return `global refresh skipped: ${message(err)}`
   }
+}
+
+/**
+ * Pure local inspection of an already-initialized managed worktree: verifies
+ * boundaries, manifest, worktree ownership marker, and linked-worktree
+ * registration without performing any network Git fetch or modifying disk.
+ */
+async function inspectLocalManagedWorktree(input: {
+  repository: string
+  identity: string
+  paths: ManagedPaths
+  git: GitRun
+}): Promise<ProjectStoreResolution> {
+  const { repository, identity, paths, git } = input
+  const boundary = await assertManagedBoundary(paths)
+  if (!boundary.ok) return unavailable(paths, repository, identity, "unproven", boundary.detail)
+
+  const read = await readManifest(paths, identity)
+  if (read.kind === "missing") {
+    return unavailable(paths, repository, identity, "unavailable", "managed project store is not initialized yet")
+  }
+  if (read.kind === "invalid" || read.kind === "mismatch") {
+    return unavailable(paths, repository, identity, "unproven", read.detail)
+  }
+
+  if (await refreshMarkerPending(paths)) {
+    return unavailable(paths, repository, identity, "unavailable", "managed project store refresh is pending")
+  }
+
+  if ((await lstatKind(paths.worktree)) !== "dir") {
+    return unavailable(paths, repository, identity, "unavailable", "managed project store is not initialized yet")
+  }
+
+  const marker = await readWorktreeMarker(paths.worktree, identity, paths)
+  if (!marker.ok || marker.kind !== "ok") {
+    return unavailable(
+      paths,
+      repository,
+      identity,
+      "unproven",
+      marker.ok ? "worktree ownership marker is missing" : marker.detail,
+    )
+  }
+
+  if (!(await isOwnedWorktree(paths.worktree, repository, identity, git))) {
+    return unavailable(paths, repository, identity, "unproven", "managed worktree is not owned by this repository")
+  }
+
+  return managed(paths, repository, identity)
 }
 
 // ─── Initialization / refresh (inside the cross-process lease) ──────────────

@@ -43,6 +43,7 @@ const defaultProbe = async (root) => {
 export async function resolveStores(projectDir, config, opts = {}) {
     const resolved = await resolveProjectStore(projectDir, {
         ...(opts.home ? { home: opts.home } : {}),
+        ...(opts.localOnly !== undefined ? { localOnly: opts.localOnly } : {}),
         ...(opts.project ?? {}),
     });
     const project = { scope: "project", root: resolved.root };
@@ -74,6 +75,7 @@ export async function resolveStores(projectDir, config, opts = {}) {
     if (kind === "dir") {
         const globalResolved = await refreshGlobalStore(globalPath, {
             ...(opts.home ? { home: opts.home } : {}),
+            ...(opts.localOnly !== undefined ? { localOnly: opts.localOnly } : {}),
             ...(opts.project?.base ? { base: opts.project.base } : {}),
             ...(opts.project?.refreshIntervalMs !== undefined ? { refreshIntervalMs: opts.project.refreshIntervalMs } : {}),
             ...(opts.project?.forceRefresh !== undefined ? { forceRefresh: opts.project.forceRefresh } : {}),
@@ -86,6 +88,47 @@ export async function resolveStores(projectDir, config, opts = {}) {
             ...(globalResolved.access ? { access: globalResolved.access } : {}),
         };
         set.defaultScope = config.defaultScope;
+        return set;
+    }
+    set.globalProblem = kind === "missing" ? "missing" : "not-directory";
+    return set;
+}
+/**
+ * Resolve only the global store (no project workspace available).
+ * Returns a `StoreSet` whose project store is marked unavailable so callers
+ * never fabricate a project store from an unrelated working directory.
+ */
+export async function resolveGlobalOnlyStore(config, opts = {}) {
+    const globalPath = globalStorePath(config, opts.home);
+    const set = {
+        project: { scope: "project", root: "" },
+        projectProblem: "unavailable",
+        defaultScope: "global",
+        globalPath,
+    };
+    if (!config.globalMemoryEnabled) {
+        set.globalProblem = "disabled";
+        return set;
+    }
+    let kind;
+    try {
+        kind = await (opts.probe ?? defaultProbe)(globalPath);
+    }
+    catch {
+        set.globalProblem = "unreadable";
+        return set;
+    }
+    if (kind === "dir") {
+        const globalResolved = await refreshGlobalStore(globalPath, {
+            ...(opts.home ? { home: opts.home } : {}),
+            ...(opts.localOnly !== undefined ? { localOnly: opts.localOnly } : {}),
+            ...(opts.global ?? {}),
+        });
+        set.global = {
+            scope: "global",
+            root: globalPath,
+            ...(globalResolved.access ? { access: globalResolved.access } : {}),
+        };
         return set;
     }
     set.globalProblem = kind === "missing" ? "missing" : "not-directory";

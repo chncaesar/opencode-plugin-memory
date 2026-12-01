@@ -38,6 +38,15 @@ export declare function buildIndexLines(memories: Memory[]): string[];
  */
 export declare function buildSystemPrompt(input: PromptInput, maxChars: number, share: number): string;
 /**
+ * Build the read-only memory block injected into Antigravity sessions at
+ * `SessionStart`. Uses the exact same budget and project-share guarantees as
+ * `buildSystemPrompt`, omits OpenCode write instructions, and includes the
+ * active workspace path so `memory_read` calls can route project queries.
+ */
+export declare function buildReadOnlySystemPrompt(input: PromptInput, maxChars: number, share: number, opts?: {
+    workspacePath?: string;
+}): string;
+/**
  * Called once per prompt build with the entries that were skipped, so the host
  * can log them without putting a filesystem message in the prompt. The callback
  * must not throw; a failing reporter never fails the prompt.
@@ -55,4 +64,13 @@ export type IndexProblemReporter = (problems: StoreReadProblem[]) => void | Prom
 export declare function loadPromptBlock(stores: StoreSet, maxChars: number, share: number, onProblems?: IndexProblemReporter, opts?: {
     legacyImportDeferred?: boolean;
 }): Promise<string>;
+/**
+ * Load the read-only memory index block for Antigravity `SessionStart`.
+ * Returns `null` when neither store has any active memories (or both are
+ * unavailable), so the hook can emit an empty JSON object `{}`.
+ */
+export declare function loadReadOnlyPromptBlock(stores: StoreSet, maxChars: number, share: number, opts?: {
+    workspacePath?: string;
+    onProblems?: IndexProblemReporter;
+}): Promise<string | null>;
 //# sourceMappingURL=summary.d.ts.map
