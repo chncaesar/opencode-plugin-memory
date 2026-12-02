@@ -7,7 +7,7 @@ import { execFile } from "child_process";
 import { promisify } from "util";
 import { handleMcpLine, handleMcpMessage } from "./mcp.js";
 import { resolveGlobalOnlyStore, resolveStores } from "./stores.js";
-import { resetProjectStoreCache } from "./projectStore.js";
+import { resetProjectStoreCache, withProjectStoreAccess } from "./projectStore.js";
 import { activeDir, retiredDir, stagingDir, writeMemoryFile } from "./storage.js";
 import { DEFAULT_CONFIG } from "./types.js";
 const execFileAsync = promisify(execFile);
@@ -49,6 +49,8 @@ describe("MCP protocol lifecycle", () => {
         const initRes = init.result;
         assert.equal(initRes.protocolVersion, "2025-03-26");
         assert.equal(initRes.serverInfo.name, "opencode-memory");
+        const pkg = JSON.parse(await fs.readFile(new URL("../package.json", import.meta.url), "utf8"));
+        assert.equal(initRes.serverInfo.version, pkg.version);
         // Notifications produce no response
         assert.equal(await handleMcpMessage({ jsonrpc: "2.0", method: "notifications/initialized" }), null);
         const ping = await handleMcpMessage({ jsonrpc: "2.0", id: 2, method: "ping" });
@@ -198,6 +200,101 @@ describe("MCP memory_read", () => {
             assert.equal(isError, false);
             assert.match(text, /Approved body from remote\./);
             assert.ok(!text.includes("Should never be read"));
+        }
+        finally {
+            await fs.rm(tmp, { recursive: true, force: true });
+        }
+    });
+    it("rejects empty or whitespace-only ids and omits write hints in read-only unavailability notes", async () => {
+        const tmp = await makeTempDir("agy-mcp-validation-");
+        try {
+            const missingGlobal = path.join(tmp, "does-not-exist");
+            const config = { ...DEFAULT_CONFIG, globalMemoryPath: missingGlobal };
+            const deps = {
+                config,
+                resolveStoresLocal: (dir, cfg) => dir ? resolveStores(dir, cfg, { localOnly: true }) : resolveGlobalOnlyStore(cfg, { localOnly: true }),
+            };
+            const emptyIds = await handleMcpMessage({
+                jsonrpc: "2.0",
+                id: 30,
+                method: "tools/call",
+                params: { name: "memory_read", arguments: { ids: [] } },
+            }, deps);
+            assert.equal(callResultText(emptyIds).isError, true);
+            const blankIds = await handleMcpMessage({
+                jsonrpc: "2.0",
+                id: 31,
+                method: "tools/call",
+                params: { name: "memory_read", arguments: { ids: ["   "] } },
+            }, deps);
+            assert.equal(callResultText(blankIds).isError, true);
+            const unavail = await handleMcpMessage({
+                jsonrpc: "2.0",
+                id: 32,
+                method: "tools/call",
+                params: { name: "memory_read", arguments: { scope: "global" } },
+            }, deps);
+            const unavailRes = callResultText(unavail);
+            assert.equal(unavailRes.isError, false);
+            assert.match(unavailRes.text, /Global store: unavailable\./);
+            assert.ok(!unavailRes.text.includes("Propose with scope"), "read-only note must not mention proposing");
+            assert.ok(!unavailRes.text.includes("memory_propose"), "read-only note must not mention memory_propose");
+            assert.ok(!unavailRes.text.includes("Nothing was written"), "read-only note must not mention writing");
+        }
+        finally {
+            await fs.rm(tmp, { recursive: true, force: true });
+        }
+    });
+    it("isolates store leases so a busy global store does not block reading project memories", async () => {
+        resetProjectStoreCache();
+        const tmp = await makeTempDir("agy-mcp-busy-");
+        try {
+            const home = path.join(tmp, "home");
+            const globalRemote = path.join(tmp, "global-remote.git");
+            const globalRepo = path.join(tmp, "global");
+            const projectDir = path.join(tmp, "plain-project");
+            await fs.mkdir(home, { recursive: true });
+            await fs.mkdir(globalRemote, { recursive: true });
+            await fs.mkdir(activeDir(projectDir), { recursive: true });
+            await git(["init", "--bare", "-b", "main"], globalRemote);
+            await git(["clone", globalRemote, globalRepo], tmp);
+            await fs.mkdir(activeDir(globalRepo), { recursive: true });
+            await writeMemoryFile(activeDir(globalRepo), makeMemory("mem-gb000001", "Global entry", "Global body"));
+            await git(["add", "."], globalRepo);
+            await git(["commit", "-m", "init global"], globalRepo);
+            await git(["push", "-u", "origin", "main"], globalRepo);
+            await writeMemoryFile(activeDir(projectDir), makeMemory("mem-pb000001", "Project entry", "Readable project body"));
+            const config = { ...DEFAULT_CONFIG, globalMemoryPath: globalRepo };
+            const initial = await resolveStores(projectDir, config, { home, localOnly: true });
+            assert.ok(initial.global?.access);
+            const deps = {
+                config,
+                lockWaitMs: 0,
+                resolveStoresLocal: (dir, cfg) => dir ? resolveStores(dir, cfg, { home, localOnly: true }) : resolveGlobalOnlyStore(cfg, { home, localOnly: true }),
+            };
+            // While global lease is held, reading both stores still returns project memories
+            await withProjectStoreAccess(initial.global.access, async () => {
+                const both = await handleMcpMessage({
+                    jsonrpc: "2.0",
+                    id: 40,
+                    method: "tools/call",
+                    params: { name: "memory_read", arguments: { cwd: projectDir } },
+                }, deps);
+                const bothRes = callResultText(both);
+                assert.equal(bothRes.isError, false);
+                assert.match(bothRes.text, /Readable project body/);
+                assert.match(bothRes.text, /Global store: busy\./);
+                // Reading only the busy global store reports an error naming the global store
+                const globalOnly = await handleMcpMessage({
+                    jsonrpc: "2.0",
+                    id: 41,
+                    method: "tools/call",
+                    params: { name: "memory_read", arguments: { scope: "global" } },
+                }, deps);
+                const globalOnlyRes = callResultText(globalOnly);
+                assert.equal(globalOnlyRes.isError, true);
+                assert.match(globalOnlyRes.text, /global memory store is busy/i);
+            });
         }
         finally {
             await fs.rm(tmp, { recursive: true, force: true });

@@ -65,6 +65,12 @@ export declare function loadPromptBlock(stores: StoreSet, maxChars: number, shar
     legacyImportDeferred?: boolean;
 }): Promise<string>;
 /**
+ * Default lease wait cap for latency-sensitive `SessionStart` reads.
+ * When a background refresh holds the lease, startup degrades immediately
+ * rather than blocking for the standard 10s tool lease timeout.
+ */
+export declare const READ_ONLY_HOOK_LOCK_WAIT_MS = 100;
+/**
  * Load the read-only memory index block for Antigravity `SessionStart`.
  * Returns `null` when neither store has any active memories (or both are
  * unavailable), so the hook can emit an empty JSON object `{}`.
@@ -72,5 +78,6 @@ export declare function loadPromptBlock(stores: StoreSet, maxChars: number, shar
 export declare function loadReadOnlyPromptBlock(stores: StoreSet, maxChars: number, share: number, opts?: {
     workspacePath?: string;
     onProblems?: IndexProblemReporter;
+    lockWaitMs?: number;
 }): Promise<string | null>;
 //# sourceMappingURL=summary.d.ts.map

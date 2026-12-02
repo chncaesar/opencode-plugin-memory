@@ -55,6 +55,7 @@ export type JsonRpcResponse = {
 export type McpDeps = {
     config?: PluginConfig;
     resolveStoresLocal?: (cwd: string | undefined, config: PluginConfig) => Promise<StoreSet>;
+    lockWaitMs?: number;
 };
 /**
  * Process a single decoded JSON-RPC message and return the response object,

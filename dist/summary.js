@@ -76,6 +76,29 @@ function renderBody(listing, lines, budget) {
     const suffix = `\n… (${listing.omitted} memory file${listing.omitted === 1 ? "" : "s"} could not be read and ${listing.omitted === 1 ? "is" : "are"} omitted from this index)`;
     return { text: rendered.text + suffix, used: rendered.used };
 }
+function renderStoreSections(input, maxChars, share) {
+    const projectLines = input.project.unavailable ? [] : buildIndexLines(input.project.memories);
+    const globalAvailable = input.global !== undefined && !input.global.unavailable;
+    const globalLines = globalAvailable ? buildIndexLines(input.global.memories) : [];
+    const reserve = Math.ceil(maxChars * (1 - share));
+    let globalPart;
+    let projectBudget = maxChars;
+    if (!input.global) {
+        globalPart = { text: input.globalNotice ?? "(not configured)", used: 0 };
+    }
+    else if (input.global.unavailable) {
+        globalPart = { text: input.globalNotice ?? INDEX_UNAVAILABLE, used: 0 };
+    }
+    else {
+        const globalBudget = Math.max(0, maxChars - Math.min(costOf(projectLines, projectLines.length), reserve));
+        globalPart = renderBody(input.global, globalLines, globalBudget);
+        projectBudget = Math.max(0, maxChars - globalPart.used);
+    }
+    const projectPart = input.project.unavailable && input.projectNotice
+        ? { text: input.projectNotice, used: 0 }
+        : renderBody(input.project, projectLines, projectBudget);
+    return { globalText: globalPart.text, projectText: projectPart.text };
+}
 /**
  * Build the block injected into every system prompt: the introduction, the
  * global index, the project index, and the writing policy.
@@ -87,34 +110,15 @@ function renderBody(listing, lines, budget) {
  * and points at `memory_read`.
  */
 export function buildSystemPrompt(input, maxChars, share) {
-    const projectLines = input.project.unavailable ? [] : buildIndexLines(input.project.memories);
-    const globalAvailable = input.global !== undefined && !input.global.unavailable;
-    const globalLines = globalAvailable ? buildIndexLines(input.global.memories) : [];
-    const reserve = Math.ceil(maxChars * (1 - share));
-    let globalPart;
-    let projectBudget = maxChars;
-    if (!input.global) {
-        globalPart = { text: input.globalNotice ?? "(not configured)", used: 0 };
-    }
-    else if (input.global.unavailable) {
-        globalPart = { text: INDEX_UNAVAILABLE, used: 0 };
-    }
-    else {
-        const globalBudget = Math.max(0, maxChars - Math.min(costOf(projectLines, projectLines.length), reserve));
-        globalPart = renderBody(input.global, globalLines, globalBudget);
-        projectBudget = Math.max(0, maxChars - globalPart.used);
-    }
-    const projectPart = input.project.unavailable && input.projectNotice
-        ? { text: input.projectNotice, used: 0 }
-        : renderBody(input.project, projectLines, projectBudget);
+    const { globalText, projectText } = renderStoreSections(input, maxChars, share);
     return [
         MEMORY_SYSTEM_INTRO,
         "",
         "Global memory index:",
-        globalPart.text,
+        globalText,
         "",
         "Project memory index (this repository):",
-        projectPart.text,
+        projectText,
         ...(input.legacyNotice ? [input.legacyNotice] : []),
         MEMORY_WRITE_POLICY,
         "",
@@ -127,26 +131,7 @@ export function buildSystemPrompt(input, maxChars, share) {
  * active workspace path so `memory_read` calls can route project queries.
  */
 export function buildReadOnlySystemPrompt(input, maxChars, share, opts = {}) {
-    const projectLines = input.project.unavailable ? [] : buildIndexLines(input.project.memories);
-    const globalAvailable = input.global !== undefined && !input.global.unavailable;
-    const globalLines = globalAvailable ? buildIndexLines(input.global.memories) : [];
-    const reserve = Math.ceil(maxChars * (1 - share));
-    let globalPart;
-    let projectBudget = maxChars;
-    if (!input.global) {
-        globalPart = { text: input.globalNotice ?? "(not configured)", used: 0 };
-    }
-    else if (input.global.unavailable) {
-        globalPart = { text: INDEX_UNAVAILABLE, used: 0 };
-    }
-    else {
-        const globalBudget = Math.max(0, maxChars - Math.min(costOf(projectLines, projectLines.length), reserve));
-        globalPart = renderBody(input.global, globalLines, globalBudget);
-        projectBudget = Math.max(0, maxChars - globalPart.used);
-    }
-    const projectPart = input.project.unavailable && input.projectNotice
-        ? { text: input.projectNotice, used: 0 }
-        : renderBody(input.project, projectLines, projectBudget);
+    const { globalText, projectText } = renderStoreSections(input, maxChars, share);
     const workspaceHint = opts.workspacePath
         ? `When calling \`memory_read\` for project memories in this session, pass \`cwd: "${opts.workspacePath}"\`.`
         : undefined;
@@ -154,9 +139,9 @@ export function buildReadOnlySystemPrompt(input, maxChars, share, opts = {}) {
         READ_ONLY_MEMORY_INTRO,
         ...(workspaceHint ? [workspaceHint] : []),
         "Global memory index:",
-        globalPart.text,
+        globalText,
         "Project memory index (this repository):",
-        projectPart.text,
+        projectText,
     ].join("\n\n");
 }
 async function reportProblems(reporter, problems) {
@@ -273,17 +258,24 @@ function readOnlyProjectNotice(problem) {
     }
 }
 /**
+ * Default lease wait cap for latency-sensitive `SessionStart` reads.
+ * When a background refresh holds the lease, startup degrades immediately
+ * rather than blocking for the standard 10s tool lease timeout.
+ */
+export const READ_ONLY_HOOK_LOCK_WAIT_MS = 100;
+/**
  * Load the read-only memory index block for Antigravity `SessionStart`.
  * Returns `null` when neither store has any active memories (or both are
  * unavailable), so the hook can emit an empty JSON object `{}`.
  */
 export async function loadReadOnlyPromptBlock(stores, maxChars, share, opts = {}) {
+    const lockWaitMs = opts.lockWaitMs ?? READ_ONLY_HOOK_LOCK_WAIT_MS;
     const projectStore = usableProjectStore(stores);
     let project = { scope: "project", memories: [], omitted: 0, unavailable: true };
     let projectBusy = false;
     if (projectStore) {
         try {
-            project = await withStoreAccess(projectStore, () => readListing(projectStore, opts.onProblems));
+            project = await withStoreAccess(projectStore, () => readListing(projectStore, opts.onProblems), { lockWaitMs });
         }
         catch (err) {
             if (err instanceof StoreAccessError)
@@ -294,7 +286,7 @@ export async function loadReadOnlyPromptBlock(stores, maxChars, share, opts = {}
     let globalBusy = false;
     if (stores.global) {
         try {
-            global = await withStoreAccess(stores.global, () => readListing(stores.global, opts.onProblems));
+            global = await withStoreAccess(stores.global, () => readListing(stores.global, opts.onProblems), { lockWaitMs });
         }
         catch (err) {
             if (err instanceof StoreAccessError) {

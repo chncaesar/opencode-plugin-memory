@@ -62,10 +62,10 @@ export function spawnBackgroundRefresh(cwd) {
 export async function runBackgroundRefresh(cwd, config = resolveStandaloneConfig()) {
     try {
         if (cwd) {
-            await resolveStores(cwd, config);
+            await resolveStores(cwd, config, { crossProcessThrottle: true });
         }
         else {
-            await resolveGlobalOnlyStore(config);
+            await resolveGlobalOnlyStore(config, { crossProcessThrottle: true });
         }
     }
     catch {
@@ -97,6 +97,7 @@ export async function runSessionStartHook(rawStdin, deps = {}) {
         const stores = await resolveLocal(cwd, config);
         const block = await loadReadOnlyPromptBlock(stores, config.maxSummaryChars, config.globalIndexShare, {
             ...(cwd ? { workspacePath: cwd } : {}),
+            ...(deps.lockWaitMs !== undefined ? { lockWaitMs: deps.lockWaitMs } : {}),
         });
         // Trigger remote refresh in the background after reading local state.
         const triggerRefresh = deps.spawnRefresh ?? spawnBackgroundRefresh;

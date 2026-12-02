@@ -8,7 +8,7 @@ import { promisify } from "util";
 import { extractWorkspaceDir, runSessionStartHook } from "./hook.js";
 import { resolveStandaloneConfig } from "./standaloneConfig.js";
 import { resolveStores } from "./stores.js";
-import { resetProjectStoreCache } from "./projectStore.js";
+import { resetProjectStoreCache, withProjectStoreAccess } from "./projectStore.js";
 import { writeMemoryFile, activeDir } from "./storage.js";
 import { DEFAULT_CONFIG } from "./types.js";
 const execFileAsync = promisify(execFile);
@@ -232,6 +232,97 @@ describe("runSessionStartHook", () => {
             assert.match(secondMsg, /\[mem-glob9999\] Global entry/);
             assert.match(secondMsg, /\[mem-proj9999\] Committed project rule/);
             assert.ok(!secondMsg.includes("mem-dirty001"), "must read managed worktree, never developer working tree");
+        }
+        finally {
+            await fs.rm(tmp, { recursive: true, force: true });
+        }
+    });
+    it("degrades quickly on lease contention and surfaces the global busy notice", async () => {
+        resetProjectStoreCache();
+        const tmp = await makeTempDir("agy-hook-busy-");
+        try {
+            const home = path.join(tmp, "home");
+            const globalRemote = path.join(tmp, "global-remote.git");
+            const globalRepo = path.join(tmp, "global");
+            const projectDir = path.join(tmp, "plain-project");
+            await fs.mkdir(home, { recursive: true });
+            await fs.mkdir(globalRemote, { recursive: true });
+            await fs.mkdir(activeDir(projectDir), { recursive: true });
+            await git(["init", "--bare", "-b", "main"], globalRemote);
+            await git(["clone", globalRemote, globalRepo], tmp);
+            await fs.mkdir(activeDir(globalRepo), { recursive: true });
+            await writeMemoryFile(activeDir(globalRepo), makeMemory("mem-globbusy", "Global busy entry", "Global body"));
+            await git(["add", "."], globalRepo);
+            await git(["commit", "-m", "init global"], globalRepo);
+            await git(["push", "-u", "origin", "main"], globalRepo);
+            await writeMemoryFile(activeDir(projectDir), makeMemory("mem-projok01", "Project ok entry", "Project body"));
+            const config = { ...DEFAULT_CONFIG, globalMemoryPath: globalRepo };
+            const initial = await resolveStores(projectDir, config, { home, localOnly: true });
+            assert.ok(initial.global?.access, "git global store should carry an access lease");
+            // Hold the global store lease while SessionStart runs
+            const started = Date.now();
+            const out = await withProjectStoreAccess(initial.global.access, async () => runSessionStartHook(JSON.stringify({ cwd: projectDir }), {
+                config,
+                resolveStoresLocal: (dir, cfg) => resolveStores(dir, cfg, { home, localOnly: true }),
+                spawnRefresh: () => undefined,
+            }));
+            const elapsed = Date.now() - started;
+            assert.ok(elapsed < 2000, `SessionStart should degrade quickly under lock contention (took ${elapsed}ms)`);
+            assert.ok("injectSteps" in out);
+            const msg = out.injectSteps[0].systemMessage.systemMessage;
+            assert.match(msg, /\[mem-projok01\] Project ok entry/);
+            assert.match(msg, /Global memory is being refreshed right now, so the global index is unavailable at startup\./);
+        }
+        finally {
+            await fs.rm(tmp, { recursive: true, force: true });
+        }
+    });
+    it("throttles background refreshes across processes using the persisted timestamp", async () => {
+        resetProjectStoreCache();
+        const tmp = await makeTempDir("agy-hook-throttle-");
+        try {
+            const home = path.join(tmp, "home");
+            const projRemote = path.join(tmp, "proj-remote.git");
+            const projRepo = path.join(tmp, "proj");
+            const globRemote = path.join(tmp, "glob-remote.git");
+            const globRepo = path.join(tmp, "glob");
+            await fs.mkdir(home, { recursive: true });
+            await fs.mkdir(projRemote, { recursive: true });
+            await fs.mkdir(globRemote, { recursive: true });
+            await git(["init", "--bare", "-b", "main"], projRemote);
+            await git(["clone", projRemote, projRepo], tmp);
+            await fs.mkdir(activeDir(projRepo), { recursive: true });
+            await writeMemoryFile(activeDir(projRepo), makeMemory("mem-pthr0001", "Project throttled", "Body"));
+            await git(["add", "."], projRepo);
+            await git(["commit", "-m", "init proj"], projRepo);
+            await git(["push", "-u", "origin", "main"], projRepo);
+            await git(["init", "--bare", "-b", "main"], globRemote);
+            await git(["clone", globRemote, globRepo], tmp);
+            await fs.mkdir(activeDir(globRepo), { recursive: true });
+            await writeMemoryFile(activeDir(globRepo), makeMemory("mem-gthr0001", "Global throttled", "Body"));
+            await git(["add", "."], globRepo);
+            await git(["commit", "-m", "init glob"], globRepo);
+            await git(["push", "-u", "origin", "main"], globRepo);
+            const config = { ...DEFAULT_CONFIG, globalMemoryPath: globRepo };
+            // First refresh populates managed worktree and writes persisted refresh timestamps
+            await resolveStores(projRepo, config, { home, crossProcessThrottle: true });
+            // Clear in-memory cache to simulate a brand-new detached `--refresh-bg` process
+            resetProjectStoreCache();
+            const networkGitCalls = [];
+            const spyGit = async (args, cwd) => {
+                if (args[0] === "fetch" || args[0] === "ls-remote")
+                    networkGitCalls.push(args);
+                return git(args, cwd);
+            };
+            const second = await resolveStores(projRepo, config, {
+                home,
+                crossProcessThrottle: true,
+                project: { git: spyGit },
+                global: { git: spyGit },
+            });
+            assert.equal(networkGitCalls.length, 0, "cross-process throttle must skip redundant remote git fetches");
+            assert.equal(second.projectProblem, undefined);
+            assert.ok(second.global);
         }
         finally {
             await fs.rm(tmp, { recursive: true, force: true });

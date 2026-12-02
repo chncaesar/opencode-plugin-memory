@@ -9,15 +9,27 @@
  * Protocol: newline-delimited JSON-RPC 2.0 over stdin/stdout (MCP stdio
  * transport). Diagnostic output is never written to stdout.
  */
-import { realpathSync } from "fs";
+import { readFileSync, realpathSync } from "fs";
 import { createInterface } from "readline";
 import { fileURLToPath } from "url";
 import { readMemories } from "./readMemory.js";
 import { resolveStandaloneConfig } from "./standaloneConfig.js";
 import { resolveGlobalOnlyStore, resolveStores } from "./stores.js";
 const SERVER_NAME = "opencode-memory";
-const SERVER_VERSION = "0.8.0";
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
+function loadServerVersion() {
+    try {
+        const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+        if (typeof pkg.version === "string" && pkg.version.trim().length > 0) {
+            return pkg.version.trim();
+        }
+    }
+    catch {
+        // Fallback if package.json is unavailable in an unusual bundle layout.
+    }
+    return "0.0.0";
+}
+const SERVER_VERSION = loadServerVersion();
 export const MEMORY_READ_TOOL = {
     name: "memory_read",
     description: "Read PR-approved active memories from the global and/or project memory stores (read-only). " +
@@ -80,6 +92,9 @@ async function executeMemoryRead(rawArgs, deps) {
             return toolTextResult("Invalid argument 'ids': expected an array of strings.", true);
         }
         ids = args["ids"].map((v) => v.trim()).filter(Boolean);
+        if (ids.length === 0) {
+            return toolTextResult("Invalid argument 'ids': must contain at least one non-empty memory ID.", true);
+        }
     }
     let scope;
     if (args["scope"] !== undefined) {
@@ -116,6 +131,7 @@ async function executeMemoryRead(rawArgs, deps) {
             ...(query !== undefined ? { query } : {}),
             ...(ids !== undefined ? { ids } : {}),
             ...(effectiveScope !== undefined ? { scope: effectiveScope } : {}),
+            ...(deps.lockWaitMs !== undefined ? { lockWaitMs: deps.lockWaitMs } : {}),
             includeRetired,
             includeStaged: false,
             readOnly: true,

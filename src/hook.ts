@@ -32,6 +32,7 @@ export type HookDeps = {
   config?: PluginConfig
   resolveStoresLocal?: (cwd: string | undefined, config: PluginConfig) => Promise<StoreSet>
   spawnRefresh?: (cwd: string | undefined) => void
+  lockWaitMs?: number
 }
 
 /**
@@ -83,9 +84,9 @@ export async function runBackgroundRefresh(
 ): Promise<void> {
   try {
     if (cwd) {
-      await resolveStores(cwd, config)
+      await resolveStores(cwd, config, { crossProcessThrottle: true })
     } else {
-      await resolveGlobalOnlyStore(config)
+      await resolveGlobalOnlyStore(config, { crossProcessThrottle: true })
     }
   } catch {
     // Background refresh is best effort and silent.
@@ -119,6 +120,7 @@ export async function runSessionStartHook(rawStdin: string, deps: HookDeps = {})
     const stores = await resolveLocal(cwd, config)
     const block = await loadReadOnlyPromptBlock(stores, config.maxSummaryChars, config.globalIndexShare, {
       ...(cwd ? { workspacePath: cwd } : {}),
+      ...(deps.lockWaitMs !== undefined ? { lockWaitMs: deps.lockWaitMs } : {}),
     })
 
     // Trigger remote refresh in the background after reading local state.

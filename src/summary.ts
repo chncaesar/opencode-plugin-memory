@@ -113,17 +113,11 @@ function renderBody(listing: ScopeListing, lines: string[], budget: number): { t
   return { text: rendered.text + suffix, used: rendered.used }
 }
 
-/**
- * Build the block injected into every system prompt: the introduction, the
- * global index, the project index, and the writing policy.
- *
- * Budget: `maxChars` is shared. The project store keeps at least
- * `1 - share` of it reserved, so a large global store cannot push project
- * entries out of the prompt entirely; budget the project store does not need
- * is available to the global store, and vice versa. A truncated section says so
- * and points at `memory_read`.
- */
-export function buildSystemPrompt(input: PromptInput, maxChars: number, share: number): string {
+function renderStoreSections(
+  input: PromptInput,
+  maxChars: number,
+  share: number,
+): { globalText: string; projectText: string } {
   const projectLines = input.project.unavailable ? [] : buildIndexLines(input.project.memories)
   const globalAvailable = input.global !== undefined && !input.global.unavailable
   const globalLines = globalAvailable ? buildIndexLines(input.global!.memories) : []
@@ -135,7 +129,7 @@ export function buildSystemPrompt(input: PromptInput, maxChars: number, share: n
   if (!input.global) {
     globalPart = { text: input.globalNotice ?? "(not configured)", used: 0 }
   } else if (input.global.unavailable) {
-    globalPart = { text: INDEX_UNAVAILABLE, used: 0 }
+    globalPart = { text: input.globalNotice ?? INDEX_UNAVAILABLE, used: 0 }
   } else {
     const globalBudget = Math.max(0, maxChars - Math.min(costOf(projectLines, projectLines.length), reserve))
     globalPart = renderBody(input.global, globalLines, globalBudget)
@@ -147,14 +141,30 @@ export function buildSystemPrompt(input: PromptInput, maxChars: number, share: n
       ? { text: input.projectNotice, used: 0 }
       : renderBody(input.project, projectLines, projectBudget)
 
+  return { globalText: globalPart.text, projectText: projectPart.text }
+}
+
+/**
+ * Build the block injected into every system prompt: the introduction, the
+ * global index, the project index, and the writing policy.
+ *
+ * Budget: `maxChars` is shared. The project store keeps at least
+ * `1 - share` of it reserved, so a large global store cannot push project
+ * entries out of the prompt entirely; budget the project store does not need
+ * is available to the global store, and vice versa. A truncated section says so
+ * and points at `memory_read`.
+ */
+export function buildSystemPrompt(input: PromptInput, maxChars: number, share: number): string {
+  const { globalText, projectText } = renderStoreSections(input, maxChars, share)
+
   return [
     MEMORY_SYSTEM_INTRO,
     "",
     "Global memory index:",
-    globalPart.text,
+    globalText,
     "",
     "Project memory index (this repository):",
-    projectPart.text,
+    projectText,
     ...(input.legacyNotice ? [input.legacyNotice] : []),
     MEMORY_WRITE_POLICY,
     "",
@@ -173,28 +183,7 @@ export function buildReadOnlySystemPrompt(
   share: number,
   opts: { workspacePath?: string } = {},
 ): string {
-  const projectLines = input.project.unavailable ? [] : buildIndexLines(input.project.memories)
-  const globalAvailable = input.global !== undefined && !input.global.unavailable
-  const globalLines = globalAvailable ? buildIndexLines(input.global!.memories) : []
-
-  const reserve = Math.ceil(maxChars * (1 - share))
-  let globalPart: { text: string; used: number }
-  let projectBudget = maxChars
-
-  if (!input.global) {
-    globalPart = { text: input.globalNotice ?? "(not configured)", used: 0 }
-  } else if (input.global.unavailable) {
-    globalPart = { text: INDEX_UNAVAILABLE, used: 0 }
-  } else {
-    const globalBudget = Math.max(0, maxChars - Math.min(costOf(projectLines, projectLines.length), reserve))
-    globalPart = renderBody(input.global, globalLines, globalBudget)
-    projectBudget = Math.max(0, maxChars - globalPart.used)
-  }
-
-  const projectPart =
-    input.project.unavailable && input.projectNotice
-      ? { text: input.projectNotice, used: 0 }
-      : renderBody(input.project, projectLines, projectBudget)
+  const { globalText, projectText } = renderStoreSections(input, maxChars, share)
 
   const workspaceHint = opts.workspacePath
     ? `When calling \`memory_read\` for project memories in this session, pass \`cwd: "${opts.workspacePath}"\`.`
@@ -204,9 +193,9 @@ export function buildReadOnlySystemPrompt(
     READ_ONLY_MEMORY_INTRO,
     ...(workspaceHint ? [workspaceHint] : []),
     "Global memory index:",
-    globalPart.text,
+    globalText,
     "Project memory index (this repository):",
-    projectPart.text,
+    projectText,
   ].join("\n\n")
 }
 
@@ -337,6 +326,13 @@ function readOnlyProjectNotice(problem: NonNullable<StoreSet["projectProblem"]>)
 }
 
 /**
+ * Default lease wait cap for latency-sensitive `SessionStart` reads.
+ * When a background refresh holds the lease, startup degrades immediately
+ * rather than blocking for the standard 10s tool lease timeout.
+ */
+export const READ_ONLY_HOOK_LOCK_WAIT_MS = 100
+
+/**
  * Load the read-only memory index block for Antigravity `SessionStart`.
  * Returns `null` when neither store has any active memories (or both are
  * unavailable), so the hook can emit an empty JSON object `{}`.
@@ -345,14 +341,15 @@ export async function loadReadOnlyPromptBlock(
   stores: StoreSet,
   maxChars: number,
   share: number,
-  opts: { workspacePath?: string; onProblems?: IndexProblemReporter } = {},
+  opts: { workspacePath?: string; onProblems?: IndexProblemReporter; lockWaitMs?: number } = {},
 ): Promise<string | null> {
+  const lockWaitMs = opts.lockWaitMs ?? READ_ONLY_HOOK_LOCK_WAIT_MS
   const projectStore = usableProjectStore(stores)
   let project: ScopeListing = { scope: "project", memories: [], omitted: 0, unavailable: true }
   let projectBusy = false
   if (projectStore) {
     try {
-      project = await withStoreAccess(projectStore, () => readListing(projectStore, opts.onProblems))
+      project = await withStoreAccess(projectStore, () => readListing(projectStore, opts.onProblems), { lockWaitMs })
     } catch (err) {
       if (err instanceof StoreAccessError) projectBusy = true
     }
@@ -362,7 +359,7 @@ export async function loadReadOnlyPromptBlock(
   let globalBusy = false
   if (stores.global) {
     try {
-      global = await withStoreAccess(stores.global, () => readListing(stores.global!, opts.onProblems))
+      global = await withStoreAccess(stores.global, () => readListing(stores.global!, opts.onProblems), { lockWaitMs })
     } catch (err) {
       if (err instanceof StoreAccessError) {
         globalBusy = true

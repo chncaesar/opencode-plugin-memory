@@ -9,7 +9,7 @@
  * Protocol: newline-delimited JSON-RPC 2.0 over stdin/stdout (MCP stdio
  * transport). Diagnostic output is never written to stdout.
  */
-import { realpathSync } from "fs"
+import { readFileSync, realpathSync } from "fs"
 import { createInterface } from "readline"
 import { fileURLToPath } from "url"
 import { readMemories } from "./readMemory.js"
@@ -18,8 +18,23 @@ import { resolveGlobalOnlyStore, resolveStores, type StoreSet } from "./stores.j
 import type { PluginConfig, Scope } from "./types.js"
 
 const SERVER_NAME = "opencode-memory"
-const SERVER_VERSION = "0.8.0"
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05"
+
+function loadServerVersion(): string {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+      version?: unknown
+    }
+    if (typeof pkg.version === "string" && pkg.version.trim().length > 0) {
+      return pkg.version.trim()
+    }
+  } catch {
+    // Fallback if package.json is unavailable in an unusual bundle layout.
+  }
+  return "0.0.0"
+}
+
+const SERVER_VERSION = loadServerVersion()
 
 export const MEMORY_READ_TOOL = {
   name: "memory_read",
@@ -82,6 +97,7 @@ export type JsonRpcResponse = {
 export type McpDeps = {
   config?: PluginConfig
   resolveStoresLocal?: (cwd: string | undefined, config: PluginConfig) => Promise<StoreSet>
+  lockWaitMs?: number
 }
 
 function okResponse(id: JsonRpcId, result: unknown): JsonRpcResponse {
@@ -122,6 +138,9 @@ async function executeMemoryRead(
       return toolTextResult("Invalid argument 'ids': expected an array of strings.", true)
     }
     ids = args["ids"].map((v) => v.trim()).filter(Boolean)
+    if (ids.length === 0) {
+      return toolTextResult("Invalid argument 'ids': must contain at least one non-empty memory ID.", true)
+    }
   }
 
   let scope: Scope | undefined
@@ -165,6 +184,7 @@ async function executeMemoryRead(
       ...(query !== undefined ? { query } : {}),
       ...(ids !== undefined ? { ids } : {}),
       ...(effectiveScope !== undefined ? { scope: effectiveScope } : {}),
+      ...(deps.lockWaitMs !== undefined ? { lockWaitMs: deps.lockWaitMs } : {}),
       includeRetired,
       includeStaged: false,
       readOnly: true,

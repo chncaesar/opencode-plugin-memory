@@ -11,8 +11,10 @@ export type ReadMemoryOptions = {
     includeRetired?: boolean;
     /** Also list staged proposals. Default true (false for read-only MCP). */
     includeStaged?: boolean;
-    /** Suppress OpenCode write-tool hints in empty-result messages. Default false. */
+    /** Suppress OpenCode write-tool hints in empty-result and availability messages. Default false. */
     readOnly?: boolean;
+    /** Optional lease wait cap in milliseconds (used by latency-sensitive callers and tests). */
+    lockWaitMs?: number;
 };
 export type ReadMemoryResult = {
     title: string;

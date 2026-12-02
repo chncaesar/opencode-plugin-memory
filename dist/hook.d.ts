@@ -12,6 +12,7 @@ export type HookDeps = {
     config?: PluginConfig;
     resolveStoresLocal?: (cwd: string | undefined, config: PluginConfig) => Promise<StoreSet>;
     spawnRefresh?: (cwd: string | undefined) => void;
+    lockWaitMs?: number;
 };
 /**
  * Extract the active workspace directory from Antigravity's `SessionStart`
