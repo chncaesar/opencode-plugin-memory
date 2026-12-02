@@ -15,3 +15,5 @@ The next session derives an index of active memory titles and IDs from both stor
 Only the index is injected by default, not every memory body. The index has a configurable size limit; if it is full, the agent can use `memory_review` or `memory_read` to inspect entries beyond the injected subset.
 
 For example, after the inventory lesson is merged into the project repository, a later session working on another inventory report can find and read the lesson automatically — even while your current branch still has local edits.
+
+If you have set up the optional [Antigravity integration]({% link antigravity.md %}), Antigravity sessions read the same merged global and project memories automatically in read-only mode.
