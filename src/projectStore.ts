@@ -129,6 +129,19 @@ export type ProjectStoreOptions = {
   refreshIntervalMs?: number
   /** Refresh now, ignoring the timing cache. */
   forceRefresh?: boolean
+  /**
+   * Read local managed store state only without running remote Git fetches or
+   * initializing a missing worktree. Used by latency-sensitive hooks and
+   * read-only consumers that offload refreshes to a background process.
+   */
+  localOnly?: boolean
+  /**
+   * Respect the cross-process persisted refresh timestamp under `<base>/.locks/`
+   * in addition to the process-local timing cache. Used by short-lived
+   * background refresh workers so concurrent sessions do not trigger redundant
+   * remote fetches.
+   */
+  crossProcessThrottle?: boolean
   /** Git runner override (tests simulate failures). */
   git?: GitRun
 }
@@ -231,6 +244,16 @@ export type GlobalStoreOptions = {
   refreshIntervalMs?: number
   /** Refresh now, ignoring the timing cache. */
   forceRefresh?: boolean
+  /**
+   * Resolve the local global store and its cross-process access descriptor
+   * without running remote Git fetches or fast-forward merges.
+   */
+  localOnly?: boolean
+  /**
+   * Respect the cross-process persisted refresh timestamp under `<base>/.locks/`
+   * in addition to the process-local timing cache.
+   */
+  crossProcessThrottle?: boolean
   /** Git runner override (tests simulate failures). */
   git?: GitRun
 }
@@ -290,6 +313,10 @@ export async function resolveProjectStore(
   const identity = commonDir ?? repository
 
   const paths = managedPaths(identity, base)
+  if (opts.localOnly) {
+    return inspectLocalManagedWorktree({ repository, identity, paths, git })
+  }
+
   const interval = opts.refreshIntervalMs ?? DEFAULT_REFRESH_INTERVAL_MS
   const key = paths.ownerDir
   const cached = cache.get(key)
@@ -300,15 +327,44 @@ export async function resolveProjectStore(
     return cached.result
   }
 
+  const access = storeAccess(paths)
+  if (
+    opts.crossProcessThrottle &&
+    !markerPending &&
+    !opts.forceRefresh &&
+    interval > 0 &&
+    (await isRecentlyRefreshed(access, interval))
+  ) {
+    const local = await inspectLocalManagedWorktree({ repository, identity, paths, git })
+    if (local.status === "managed") {
+      cache.set(key, { at: Date.now(), result: local })
+      return local
+    }
+  }
+
   const running = inflight.get(key)
   if (running) return running
 
   const job = (async (): Promise<ProjectStoreResolution> => {
     let result: ProjectStoreResolution
     try {
-      result = await withProjectStoreAccess(storeAccess(paths), () =>
-        initializeOrRefresh({ repository, identity, paths, git }),
-      )
+      result = await withProjectStoreAccess(access, async () => {
+        if (
+          opts.crossProcessThrottle &&
+          !opts.forceRefresh &&
+          interval > 0 &&
+          !(await refreshMarkerPending(paths)) &&
+          (await isRecentlyRefreshed(access, interval))
+        ) {
+          const local = await inspectLocalManagedWorktree({ repository, identity, paths, git })
+          if (local.status === "managed") return local
+        }
+        const refreshed = await initializeOrRefresh({ repository, identity, paths, git })
+        if (refreshed.status === "managed") {
+          await writeRefreshStamp(access)
+        }
+        return refreshed
+      })
     } catch (err) {
       // Serialization timed out or a lock I/O failed. A previous complete root
       // is the best answer *only* when no incomplete-refresh marker is pending:
@@ -377,11 +433,25 @@ export async function refreshGlobalStore(
     name: `global-${managedName(commonDir)}`,
     directRoot: canonicalRoot,
   }
+  if (opts.localOnly) {
+    return { root: globalRoot, access }
+  }
   const interval = opts.refreshIntervalMs ?? DEFAULT_REFRESH_INTERVAL_MS
   const key = `${access.base}:${access.name}`
   const cached = globalCache.get(key)
   if (!opts.forceRefresh && cached && interval > 0 && Date.now() - cached.at < interval) {
     return { ...cached.result, root: globalRoot }
+  }
+
+  if (
+    opts.crossProcessThrottle &&
+    !opts.forceRefresh &&
+    interval > 0 &&
+    (await isRecentlyRefreshed(access, interval))
+  ) {
+    const result: GlobalStoreResolution = { root: globalRoot, access }
+    globalCache.set(key, { at: Date.now(), result })
+    return result
   }
 
   const running = globalInflight.get(key)
@@ -394,7 +464,16 @@ export async function refreshGlobalStore(
     await fs.mkdir(base, { recursive: true })
     let detail: string | undefined
     try {
-      detail = await withProjectStoreAccess(access, () => fastForwardGlobalClone(canonicalRoot, git))
+      detail = await withProjectStoreAccess(access, async () => {
+        if (opts.crossProcessThrottle && !opts.forceRefresh && interval > 0 && (await isRecentlyRefreshed(access, interval))) {
+          return undefined
+        }
+        const errDetail = await fastForwardGlobalClone(canonicalRoot, git)
+        if (errDetail === undefined) {
+          await writeRefreshStamp(access)
+        }
+        return errDetail
+      })
     } catch (err) {
       detail = message(err)
     }
@@ -454,6 +533,55 @@ async function fastForwardGlobalClone(root: string, git: GitRun): Promise<string
   } catch (err) {
     return `global refresh skipped: ${message(err)}`
   }
+}
+
+/**
+ * Pure local inspection of an already-initialized managed worktree: verifies
+ * boundaries, manifest, worktree ownership marker, and linked-worktree
+ * registration without performing any network Git fetch or modifying disk.
+ */
+async function inspectLocalManagedWorktree(input: {
+  repository: string
+  identity: string
+  paths: ManagedPaths
+  git: GitRun
+}): Promise<ProjectStoreResolution> {
+  const { repository, identity, paths, git } = input
+  const boundary = await assertManagedBoundary(paths)
+  if (!boundary.ok) return unavailable(paths, repository, identity, "unproven", boundary.detail)
+
+  const read = await readManifest(paths, identity)
+  if (read.kind === "missing") {
+    return unavailable(paths, repository, identity, "unavailable", "managed project store is not initialized yet")
+  }
+  if (read.kind === "invalid" || read.kind === "mismatch") {
+    return unavailable(paths, repository, identity, "unproven", read.detail)
+  }
+
+  if (await refreshMarkerPending(paths)) {
+    return unavailable(paths, repository, identity, "unavailable", "managed project store refresh is pending")
+  }
+
+  if ((await lstatKind(paths.worktree)) !== "dir") {
+    return unavailable(paths, repository, identity, "unavailable", "managed project store is not initialized yet")
+  }
+
+  const marker = await readWorktreeMarker(paths.worktree, identity, paths)
+  if (!marker.ok || marker.kind !== "ok") {
+    return unavailable(
+      paths,
+      repository,
+      identity,
+      "unproven",
+      marker.ok ? "worktree ownership marker is missing" : marker.detail,
+    )
+  }
+
+  if (!(await isOwnedWorktree(paths.worktree, repository, identity, git))) {
+    return unavailable(paths, repository, identity, "unproven", "managed worktree is not owned by this repository")
+  }
+
+  return managed(paths, repository, identity)
 }
 
 // ─── Initialization / refresh (inside the cross-process lease) ──────────────
@@ -1377,6 +1505,11 @@ export function storeAccess(paths: ManagedPaths): ProjectStoreAccess {
   return { base: paths.base, name: paths.name }
 }
 
+export type StoreAccessOptions = {
+  /** Maximum milliseconds to wait for a contended cross-process lease. Defaults to `LOCK_WAIT_MS` (10s). */
+  lockWaitMs?: number
+}
+
 /**
  * Take the shared access lease for managed-store filesystem operations.
  * Global and plain-directory stores do not call this (their Store has no
@@ -1385,8 +1518,9 @@ export function storeAccess(paths: ManagedPaths): ProjectStoreAccess {
 export async function withProjectStoreAccess<T>(
   access: ProjectStoreAccess,
   fn: () => Promise<T>,
+  opts: StoreAccessOptions = {},
 ): Promise<T> {
-  const release = await acquireLease(access)
+  const release = await acquireLease(access, opts.lockWaitMs)
   try {
     return await fn()
   } finally {
@@ -1445,6 +1579,34 @@ function leasePath(access: ProjectStoreAccess): string {
   return path.join(access.base, LOCK_DIR, `${access.name}.lock`)
 }
 
+function refreshStampPath(access: ProjectStoreAccess): string {
+  return path.join(access.base, LOCK_DIR, `${access.name}.refreshed`)
+}
+
+async function isRecentlyRefreshed(access: ProjectStoreAccess, interval: number): Promise<boolean> {
+  if (interval <= 0) return false
+  try {
+    const raw = (await fs.readFile(refreshStampPath(access), "utf8")).trim()
+    const stamp = Number(raw)
+    return Number.isFinite(stamp) && stamp > 0 && Date.now() - stamp < interval
+  } catch {
+    return false
+  }
+}
+
+async function writeRefreshStamp(access: ProjectStoreAccess, at: number = Date.now()): Promise<void> {
+  try {
+    const dir = path.join(access.base, LOCK_DIR)
+    await fs.mkdir(dir, { recursive: true })
+    const target = refreshStampPath(access)
+    const tmp = `${target}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`
+    await fs.writeFile(tmp, `${at}\n`, "utf8")
+    await fs.rename(tmp, target)
+  } catch {
+    // Best effort: never fail a completed refresh if the throttle stamp cannot be written.
+  }
+}
+
 /**
  * How a lease directory/file is read: the owner token, or "" for malformed
  * ownership (missing/empty/unreadable). Symlinks are never followed.
@@ -1470,12 +1632,14 @@ async function readLeaseOwner(target: string): Promise<string | null> {
  * removal, so a newly acquired canonical lease can never be deleted by a slow
  * competitor. A live PID is never considered stale by age.
  */
-async function acquireLease(access: ProjectStoreAccess): Promise<() => Promise<void>> {
+async function acquireLease(access: ProjectStoreAccess, lockWaitMs: number = LOCK_WAIT_MS): Promise<() => Promise<void>> {
   const dir = path.join(access.base, LOCK_DIR)
   await fs.mkdir(dir, { recursive: true })
   const canonical = leasePath(access)
   const token = `${process.pid}:${Date.now()}:${crypto.randomBytes(6).toString("hex")}`
-  const deadline = Date.now() + LOCK_WAIT_MS
+  const waitMs = Math.max(0, lockWaitMs)
+  const deadline = Date.now() + waitMs
+  const label = access.directRoot ? "global" : "project"
 
   for (;;) {
     const tmp = path.join(dir, `.${access.name}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`)
@@ -1498,12 +1662,12 @@ async function acquireLease(access: ProjectStoreAccess): Promise<() => Promise<v
       await takeOverStale(canonical, dir, access.name, seen)
       continue
     }
-    if (Date.now() > deadline) {
+    if (waitMs === 0 || Date.now() >= deadline) {
       throw new StoreAccessError(
-        "The project memory store is busy: another session or a refresh holds it. Try again in a moment.",
+        `The ${label} memory store is busy: another session or a refresh holds it. Try again in a moment.`,
       )
     }
-    await sleep(LOCK_POLL_MS)
+    await sleep(Math.min(LOCK_POLL_MS, Math.max(1, deadline - Date.now())))
   }
 }
 

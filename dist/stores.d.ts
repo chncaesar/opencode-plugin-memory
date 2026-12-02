@@ -1,6 +1,6 @@
 import type { PluginConfig, Scope } from "./types.js";
-import { StoreAccessError, type GlobalStoreOptions, type ProjectStoreAccess, type ProjectStoreOptions, type ProjectStoreProblem } from "./projectStore.js";
-export { StoreAccessError };
+import { StoreAccessError, type GlobalStoreOptions, type ProjectStoreAccess, type ProjectStoreOptions, type ProjectStoreProblem, type StoreAccessOptions } from "./projectStore.js";
+export { StoreAccessError, type StoreAccessOptions };
 /**
  * A memory store: a directory laid out exactly like a project's `memory/`
  * folder, with `memory/active/`, `memory/retired/` and a machine-local
@@ -70,9 +70,25 @@ export type DirProbe = (root: string) => Promise<"dir" | "missing" | "other">;
 export declare function resolveStores(projectDir: string, config: PluginConfig, opts?: {
     home?: string;
     probe?: DirProbe;
+    /** Read local state only without running remote Git fetches or creating worktrees. */
+    localOnly?: boolean;
+    /** Respect persisted cross-process refresh timestamps in addition to the process-local cache. */
+    crossProcessThrottle?: boolean;
     /** Internal test injection for the managed project store. */
     project?: ProjectStoreOptions;
     /** Internal test injection for the global store refresh. */
+    global?: GlobalStoreOptions;
+}): Promise<StoreSet>;
+/**
+ * Resolve only the global store (no project workspace available).
+ * Returns a `StoreSet` whose project store is marked unavailable so callers
+ * never fabricate a project store from an unrelated working directory.
+ */
+export declare function resolveGlobalOnlyStore(config: PluginConfig, opts?: {
+    home?: string;
+    probe?: DirProbe;
+    localOnly?: boolean;
+    crossProcessThrottle?: boolean;
     global?: GlobalStoreOptions;
 }): Promise<StoreSet>;
 /**
@@ -96,7 +112,7 @@ export declare function availableStores(stores: StoreSet): Store[];
  * A pending incomplete-refresh marker makes the consumer fail closed: the store
  * must be recovered by a resolve before anyone reads or writes it.
  */
-export declare function withStoreAccess<T>(store: Store, fn: () => Promise<T>): Promise<T>;
+export declare function withStoreAccess<T>(store: Store, fn: () => Promise<T>, opts?: StoreAccessOptions): Promise<T>;
 /**
  * One line for the system prompt. Path-free, like the global notice: the model
  * only needs to know the project store is unavailable and that project writes

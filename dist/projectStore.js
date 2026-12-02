@@ -166,6 +166,9 @@ export async function resolveProjectStore(projectDir, opts = {}) {
     const commonDir = await gitCommonDir(repository, git);
     const identity = commonDir ?? repository;
     const paths = managedPaths(identity, base);
+    if (opts.localOnly) {
+        return inspectLocalManagedWorktree({ repository, identity, paths, git });
+    }
     const interval = opts.refreshIntervalMs ?? DEFAULT_REFRESH_INTERVAL_MS;
     const key = paths.ownerDir;
     const cached = cache.get(key);
@@ -175,13 +178,40 @@ export async function resolveProjectStore(projectDir, opts = {}) {
     if (!markerPending && !opts.forceRefresh && cached && interval > 0 && Date.now() - cached.at < interval) {
         return cached.result;
     }
+    const access = storeAccess(paths);
+    if (opts.crossProcessThrottle &&
+        !markerPending &&
+        !opts.forceRefresh &&
+        interval > 0 &&
+        (await isRecentlyRefreshed(access, interval))) {
+        const local = await inspectLocalManagedWorktree({ repository, identity, paths, git });
+        if (local.status === "managed") {
+            cache.set(key, { at: Date.now(), result: local });
+            return local;
+        }
+    }
     const running = inflight.get(key);
     if (running)
         return running;
     const job = (async () => {
         let result;
         try {
-            result = await withProjectStoreAccess(storeAccess(paths), () => initializeOrRefresh({ repository, identity, paths, git }));
+            result = await withProjectStoreAccess(access, async () => {
+                if (opts.crossProcessThrottle &&
+                    !opts.forceRefresh &&
+                    interval > 0 &&
+                    !(await refreshMarkerPending(paths)) &&
+                    (await isRecentlyRefreshed(access, interval))) {
+                    const local = await inspectLocalManagedWorktree({ repository, identity, paths, git });
+                    if (local.status === "managed")
+                        return local;
+                }
+                const refreshed = await initializeOrRefresh({ repository, identity, paths, git });
+                if (refreshed.status === "managed") {
+                    await writeRefreshStamp(access);
+                }
+                return refreshed;
+            });
         }
         catch (err) {
             // Serialization timed out or a lock I/O failed. A previous complete root
@@ -248,11 +278,22 @@ export async function refreshGlobalStore(globalRoot, opts = {}) {
         name: `global-${managedName(commonDir)}`,
         directRoot: canonicalRoot,
     };
+    if (opts.localOnly) {
+        return { root: globalRoot, access };
+    }
     const interval = opts.refreshIntervalMs ?? DEFAULT_REFRESH_INTERVAL_MS;
     const key = `${access.base}:${access.name}`;
     const cached = globalCache.get(key);
     if (!opts.forceRefresh && cached && interval > 0 && Date.now() - cached.at < interval) {
         return { ...cached.result, root: globalRoot };
+    }
+    if (opts.crossProcessThrottle &&
+        !opts.forceRefresh &&
+        interval > 0 &&
+        (await isRecentlyRefreshed(access, interval))) {
+        const result = { root: globalRoot, access };
+        globalCache.set(key, { at: Date.now(), result });
+        return result;
     }
     const running = globalInflight.get(key);
     if (running) {
@@ -263,7 +304,16 @@ export async function refreshGlobalStore(globalRoot, opts = {}) {
         await fs.mkdir(base, { recursive: true });
         let detail;
         try {
-            detail = await withProjectStoreAccess(access, () => fastForwardGlobalClone(canonicalRoot, git));
+            detail = await withProjectStoreAccess(access, async () => {
+                if (opts.crossProcessThrottle && !opts.forceRefresh && interval > 0 && (await isRecentlyRefreshed(access, interval))) {
+                    return undefined;
+                }
+                const errDetail = await fastForwardGlobalClone(canonicalRoot, git);
+                if (errDetail === undefined) {
+                    await writeRefreshStamp(access);
+                }
+                return errDetail;
+            });
         }
         catch (err) {
             detail = message(err);
@@ -325,6 +375,38 @@ async function fastForwardGlobalClone(root, git) {
     catch (err) {
         return `global refresh skipped: ${message(err)}`;
     }
+}
+/**
+ * Pure local inspection of an already-initialized managed worktree: verifies
+ * boundaries, manifest, worktree ownership marker, and linked-worktree
+ * registration without performing any network Git fetch or modifying disk.
+ */
+async function inspectLocalManagedWorktree(input) {
+    const { repository, identity, paths, git } = input;
+    const boundary = await assertManagedBoundary(paths);
+    if (!boundary.ok)
+        return unavailable(paths, repository, identity, "unproven", boundary.detail);
+    const read = await readManifest(paths, identity);
+    if (read.kind === "missing") {
+        return unavailable(paths, repository, identity, "unavailable", "managed project store is not initialized yet");
+    }
+    if (read.kind === "invalid" || read.kind === "mismatch") {
+        return unavailable(paths, repository, identity, "unproven", read.detail);
+    }
+    if (await refreshMarkerPending(paths)) {
+        return unavailable(paths, repository, identity, "unavailable", "managed project store refresh is pending");
+    }
+    if ((await lstatKind(paths.worktree)) !== "dir") {
+        return unavailable(paths, repository, identity, "unavailable", "managed project store is not initialized yet");
+    }
+    const marker = await readWorktreeMarker(paths.worktree, identity, paths);
+    if (!marker.ok || marker.kind !== "ok") {
+        return unavailable(paths, repository, identity, "unproven", marker.ok ? "worktree ownership marker is missing" : marker.detail);
+    }
+    if (!(await isOwnedWorktree(paths.worktree, repository, identity, git))) {
+        return unavailable(paths, repository, identity, "unproven", "managed worktree is not owned by this repository");
+    }
+    return managed(paths, repository, identity);
 }
 // ─── Initialization / refresh (inside the cross-process lease) ──────────────
 async function initializeOrRefresh(input) {
@@ -1144,8 +1226,8 @@ export function storeAccess(paths) {
  * Global and plain-directory stores do not call this (their Store has no
  * `access`), so they stay no-ops behind `withStoreAccess`.
  */
-export async function withProjectStoreAccess(access, fn) {
-    const release = await acquireLease(access);
+export async function withProjectStoreAccess(access, fn, opts = {}) {
+    const release = await acquireLease(access, opts.lockWaitMs);
     try {
         return await fn();
     }
@@ -1201,6 +1283,34 @@ export async function assertAccessBoundary(access) {
 function leasePath(access) {
     return path.join(access.base, LOCK_DIR, `${access.name}.lock`);
 }
+function refreshStampPath(access) {
+    return path.join(access.base, LOCK_DIR, `${access.name}.refreshed`);
+}
+async function isRecentlyRefreshed(access, interval) {
+    if (interval <= 0)
+        return false;
+    try {
+        const raw = (await fs.readFile(refreshStampPath(access), "utf8")).trim();
+        const stamp = Number(raw);
+        return Number.isFinite(stamp) && stamp > 0 && Date.now() - stamp < interval;
+    }
+    catch {
+        return false;
+    }
+}
+async function writeRefreshStamp(access, at = Date.now()) {
+    try {
+        const dir = path.join(access.base, LOCK_DIR);
+        await fs.mkdir(dir, { recursive: true });
+        const target = refreshStampPath(access);
+        const tmp = `${target}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+        await fs.writeFile(tmp, `${at}\n`, "utf8");
+        await fs.rename(tmp, target);
+    }
+    catch {
+        // Best effort: never fail a completed refresh if the throttle stamp cannot be written.
+    }
+}
 /**
  * How a lease directory/file is read: the owner token, or "" for malformed
  * ownership (missing/empty/unreadable). Symlinks are never followed.
@@ -1228,12 +1338,14 @@ async function readLeaseOwner(target) {
  * removal, so a newly acquired canonical lease can never be deleted by a slow
  * competitor. A live PID is never considered stale by age.
  */
-async function acquireLease(access) {
+async function acquireLease(access, lockWaitMs = LOCK_WAIT_MS) {
     const dir = path.join(access.base, LOCK_DIR);
     await fs.mkdir(dir, { recursive: true });
     const canonical = leasePath(access);
     const token = `${process.pid}:${Date.now()}:${crypto.randomBytes(6).toString("hex")}`;
-    const deadline = Date.now() + LOCK_WAIT_MS;
+    const waitMs = Math.max(0, lockWaitMs);
+    const deadline = Date.now() + waitMs;
+    const label = access.directRoot ? "global" : "project";
     for (;;) {
         const tmp = path.join(dir, `.${access.name}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`);
         await fs.mkdir(tmp);
@@ -1257,10 +1369,10 @@ async function acquireLease(access) {
             await takeOverStale(canonical, dir, access.name, seen);
             continue;
         }
-        if (Date.now() > deadline) {
-            throw new StoreAccessError("The project memory store is busy: another session or a refresh holds it. Try again in a moment.");
+        if (waitMs === 0 || Date.now() >= deadline) {
+            throw new StoreAccessError(`The ${label} memory store is busy: another session or a refresh holds it. Try again in a moment.`);
         }
-        await sleep(LOCK_POLL_MS);
+        await sleep(Math.min(LOCK_POLL_MS, Math.max(1, deadline - Date.now())));
     }
 }
 function makeRelease(canonical, token) {

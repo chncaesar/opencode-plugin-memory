@@ -13,9 +13,10 @@ import {
   type ProjectStoreAccess,
   type ProjectStoreOptions,
   type ProjectStoreProblem,
+  type StoreAccessOptions,
 } from "./projectStore.js"
 
-export { StoreAccessError }
+export { StoreAccessError, type StoreAccessOptions }
 
 /**
  * A memory store: a directory laid out exactly like a project's `memory/`
@@ -111,6 +112,10 @@ export async function resolveStores(
   opts: {
     home?: string
     probe?: DirProbe
+    /** Read local state only without running remote Git fetches or creating worktrees. */
+    localOnly?: boolean
+    /** Respect persisted cross-process refresh timestamps in addition to the process-local cache. */
+    crossProcessThrottle?: boolean
     /** Internal test injection for the managed project store. */
     project?: ProjectStoreOptions
     /** Internal test injection for the global store refresh. */
@@ -119,6 +124,8 @@ export async function resolveStores(
 ): Promise<StoreSet> {
   const resolved = await resolveProjectStore(projectDir, {
     ...(opts.home ? { home: opts.home } : {}),
+    ...(opts.localOnly !== undefined ? { localOnly: opts.localOnly } : {}),
+    ...(opts.crossProcessThrottle !== undefined ? { crossProcessThrottle: opts.crossProcessThrottle } : {}),
     ...(opts.project ?? {}),
   })
   const project: Store = { scope: "project", root: resolved.root }
@@ -152,6 +159,8 @@ export async function resolveStores(
   if (kind === "dir") {
     const globalResolved = await refreshGlobalStore(globalPath, {
       ...(opts.home ? { home: opts.home } : {}),
+      ...(opts.localOnly !== undefined ? { localOnly: opts.localOnly } : {}),
+      ...(opts.crossProcessThrottle !== undefined ? { crossProcessThrottle: opts.crossProcessThrottle } : {}),
       ...(opts.project?.base ? { base: opts.project.base } : {}),
       ...(opts.project?.refreshIntervalMs !== undefined ? { refreshIntervalMs: opts.project.refreshIntervalMs } : {}),
       ...(opts.project?.forceRefresh !== undefined ? { forceRefresh: opts.project.forceRefresh } : {}),
@@ -164,6 +173,60 @@ export async function resolveStores(
       ...(globalResolved.access ? { access: globalResolved.access } : {}),
     }
     set.defaultScope = config.defaultScope
+    return set
+  }
+
+  set.globalProblem = kind === "missing" ? "missing" : "not-directory"
+  return set
+}
+
+/**
+ * Resolve only the global store (no project workspace available).
+ * Returns a `StoreSet` whose project store is marked unavailable so callers
+ * never fabricate a project store from an unrelated working directory.
+ */
+export async function resolveGlobalOnlyStore(
+  config: PluginConfig,
+  opts: {
+    home?: string
+    probe?: DirProbe
+    localOnly?: boolean
+    crossProcessThrottle?: boolean
+    global?: GlobalStoreOptions
+  } = {},
+): Promise<StoreSet> {
+  const globalPath = globalStorePath(config, opts.home)
+  const set: StoreSet = {
+    project: { scope: "project", root: "" },
+    projectProblem: "unavailable",
+    defaultScope: "global",
+    globalPath,
+  }
+  if (!config.globalMemoryEnabled) {
+    set.globalProblem = "disabled"
+    return set
+  }
+
+  let kind: "dir" | "missing" | "other"
+  try {
+    kind = await (opts.probe ?? defaultProbe)(globalPath)
+  } catch {
+    set.globalProblem = "unreadable"
+    return set
+  }
+
+  if (kind === "dir") {
+    const globalResolved = await refreshGlobalStore(globalPath, {
+      ...(opts.home ? { home: opts.home } : {}),
+      ...(opts.localOnly !== undefined ? { localOnly: opts.localOnly } : {}),
+      ...(opts.crossProcessThrottle !== undefined ? { crossProcessThrottle: opts.crossProcessThrottle } : {}),
+      ...(opts.global ?? {}),
+    })
+    set.global = {
+      scope: "global",
+      root: globalPath,
+      ...(globalResolved.access ? { access: globalResolved.access } : {}),
+    }
     return set
   }
 
@@ -205,26 +268,34 @@ export function availableStores(stores: StoreSet): Store[] {
  * A pending incomplete-refresh marker makes the consumer fail closed: the store
  * must be recovered by a resolve before anyone reads or writes it.
  */
-export async function withStoreAccess<T>(store: Store, fn: () => Promise<T>): Promise<T> {
+export async function withStoreAccess<T>(
+  store: Store,
+  fn: () => Promise<T>,
+  opts?: StoreAccessOptions,
+): Promise<T> {
   const access = store.access
   if (!access) return fn()
   const label = store.scope === "global" ? "global" : "project"
-  return withProjectStoreAccess(access, async () => {
-    // Re-check the path under the lease: a cached Store must never follow a
-    // symlink swapped in after resolution.
-    const boundary = await assertAccessBoundary(access)
-    if (!boundary.ok) {
-      throw new StoreAccessError(
-        `The ${label} memory store path is no longer valid (${boundary.detail}); nothing was read or written.`,
-      )
-    }
-    if (!access.directRoot && (await pendingRefreshForAccess(access))) {
-      throw new StoreAccessError(
-        "The project memory store is recovering from an interrupted refresh. Try again in a moment.",
-      )
-    }
-    return fn()
-  })
+  return withProjectStoreAccess(
+    access,
+    async () => {
+      // Re-check the path under the lease: a cached Store must never follow a
+      // symlink swapped in after resolution.
+      const boundary = await assertAccessBoundary(access)
+      if (!boundary.ok) {
+        throw new StoreAccessError(
+          `The ${label} memory store path is no longer valid (${boundary.detail}); nothing was read or written.`,
+        )
+      }
+      if (!access.directRoot && (await pendingRefreshForAccess(access))) {
+        throw new StoreAccessError(
+          "The project memory store is recovering from an interrupted refresh. Try again in a moment.",
+        )
+      }
+      return fn()
+    },
+    opts,
+  )
 }
 
 /**

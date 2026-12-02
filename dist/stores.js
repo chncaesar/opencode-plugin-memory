@@ -43,6 +43,8 @@ const defaultProbe = async (root) => {
 export async function resolveStores(projectDir, config, opts = {}) {
     const resolved = await resolveProjectStore(projectDir, {
         ...(opts.home ? { home: opts.home } : {}),
+        ...(opts.localOnly !== undefined ? { localOnly: opts.localOnly } : {}),
+        ...(opts.crossProcessThrottle !== undefined ? { crossProcessThrottle: opts.crossProcessThrottle } : {}),
         ...(opts.project ?? {}),
     });
     const project = { scope: "project", root: resolved.root };
@@ -74,6 +76,8 @@ export async function resolveStores(projectDir, config, opts = {}) {
     if (kind === "dir") {
         const globalResolved = await refreshGlobalStore(globalPath, {
             ...(opts.home ? { home: opts.home } : {}),
+            ...(opts.localOnly !== undefined ? { localOnly: opts.localOnly } : {}),
+            ...(opts.crossProcessThrottle !== undefined ? { crossProcessThrottle: opts.crossProcessThrottle } : {}),
             ...(opts.project?.base ? { base: opts.project.base } : {}),
             ...(opts.project?.refreshIntervalMs !== undefined ? { refreshIntervalMs: opts.project.refreshIntervalMs } : {}),
             ...(opts.project?.forceRefresh !== undefined ? { forceRefresh: opts.project.forceRefresh } : {}),
@@ -86,6 +90,48 @@ export async function resolveStores(projectDir, config, opts = {}) {
             ...(globalResolved.access ? { access: globalResolved.access } : {}),
         };
         set.defaultScope = config.defaultScope;
+        return set;
+    }
+    set.globalProblem = kind === "missing" ? "missing" : "not-directory";
+    return set;
+}
+/**
+ * Resolve only the global store (no project workspace available).
+ * Returns a `StoreSet` whose project store is marked unavailable so callers
+ * never fabricate a project store from an unrelated working directory.
+ */
+export async function resolveGlobalOnlyStore(config, opts = {}) {
+    const globalPath = globalStorePath(config, opts.home);
+    const set = {
+        project: { scope: "project", root: "" },
+        projectProblem: "unavailable",
+        defaultScope: "global",
+        globalPath,
+    };
+    if (!config.globalMemoryEnabled) {
+        set.globalProblem = "disabled";
+        return set;
+    }
+    let kind;
+    try {
+        kind = await (opts.probe ?? defaultProbe)(globalPath);
+    }
+    catch {
+        set.globalProblem = "unreadable";
+        return set;
+    }
+    if (kind === "dir") {
+        const globalResolved = await refreshGlobalStore(globalPath, {
+            ...(opts.home ? { home: opts.home } : {}),
+            ...(opts.localOnly !== undefined ? { localOnly: opts.localOnly } : {}),
+            ...(opts.crossProcessThrottle !== undefined ? { crossProcessThrottle: opts.crossProcessThrottle } : {}),
+            ...(opts.global ?? {}),
+        });
+        set.global = {
+            scope: "global",
+            root: globalPath,
+            ...(globalResolved.access ? { access: globalResolved.access } : {}),
+        };
         return set;
     }
     set.globalProblem = kind === "missing" ? "missing" : "not-directory";
@@ -124,7 +170,7 @@ export function availableStores(stores) {
  * A pending incomplete-refresh marker makes the consumer fail closed: the store
  * must be recovered by a resolve before anyone reads or writes it.
  */
-export async function withStoreAccess(store, fn) {
+export async function withStoreAccess(store, fn, opts) {
     const access = store.access;
     if (!access)
         return fn();
@@ -140,7 +186,7 @@ export async function withStoreAccess(store, fn) {
             throw new StoreAccessError("The project memory store is recovering from an interrupted refresh. Try again in a moment.");
         }
         return fn();
-    });
+    }, opts);
 }
 /**
  * One line for the system prompt. Path-free, like the global notice: the model

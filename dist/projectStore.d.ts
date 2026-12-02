@@ -86,6 +86,19 @@ export type ProjectStoreOptions = {
     refreshIntervalMs?: number;
     /** Refresh now, ignoring the timing cache. */
     forceRefresh?: boolean;
+    /**
+     * Read local managed store state only without running remote Git fetches or
+     * initializing a missing worktree. Used by latency-sensitive hooks and
+     * read-only consumers that offload refreshes to a background process.
+     */
+    localOnly?: boolean;
+    /**
+     * Respect the cross-process persisted refresh timestamp under `<base>/.locks/`
+     * in addition to the process-local timing cache. Used by short-lived
+     * background refresh workers so concurrent sessions do not trigger redundant
+     * remote fetches.
+     */
+    crossProcessThrottle?: boolean;
     /** Git runner override (tests simulate failures). */
     git?: GitRun;
 };
@@ -133,6 +146,16 @@ export type GlobalStoreOptions = {
     refreshIntervalMs?: number;
     /** Refresh now, ignoring the timing cache. */
     forceRefresh?: boolean;
+    /**
+     * Resolve the local global store and its cross-process access descriptor
+     * without running remote Git fetches or fast-forward merges.
+     */
+    localOnly?: boolean;
+    /**
+     * Respect the cross-process persisted refresh timestamp under `<base>/.locks/`
+     * in addition to the process-local timing cache.
+     */
+    crossProcessThrottle?: boolean;
     /** Git runner override (tests simulate failures). */
     git?: GitRun;
 };
@@ -181,12 +204,16 @@ export declare function refreshMarkerPending(paths: ManagedPaths): Promise<boole
 export declare function copyLegacyRuntimeState(repository: string, worktree: string): Promise<void>;
 /** Lease descriptor for a managed store, carried on `Store.access`. */
 export declare function storeAccess(paths: ManagedPaths): ProjectStoreAccess;
+export type StoreAccessOptions = {
+    /** Maximum milliseconds to wait for a contended cross-process lease. Defaults to `LOCK_WAIT_MS` (10s). */
+    lockWaitMs?: number;
+};
 /**
  * Take the shared access lease for managed-store filesystem operations.
  * Global and plain-directory stores do not call this (their Store has no
  * `access`), so they stay no-ops behind `withStoreAccess`.
  */
-export declare function withProjectStoreAccess<T>(access: ProjectStoreAccess, fn: () => Promise<T>): Promise<T>;
+export declare function withProjectStoreAccess<T>(access: ProjectStoreAccess, fn: () => Promise<T>, opts?: StoreAccessOptions): Promise<T>;
 /** True when a managed store carries an incomplete-refresh marker. */
 export declare function pendingRefreshForAccess(access: ProjectStoreAccess): Promise<boolean>;
 /**
