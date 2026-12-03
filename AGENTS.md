@@ -11,6 +11,8 @@ An OpenCode plugin (`server` / `setup` hook) that:
 
 The LLM never writes shared truth directly. It only writes a proposal file into a machine-local, git-ignored `.memory/staging/` folder. A local **bot** (`src/bot.ts`) watches staging, branches, commits each proposal into `memory/active/`, and opens a pull request. A human merges it — merge is the only approval. The next session derives its prompt index from `memory/active/`.
 
+This package also ships a read-only integration for Google Antigravity (`opencode-memory-hook` + `opencode-memory-mcp`) that injects the same active-memory index at session start and exposes `memory_read` over Stdio MCP without duplicating store logic.
+
 ## Two stores
 
 - **Global** — one private repository of the user, cloned at `globalMemoryPath` (default `~/.local/share/opencode/memory`), read by every session in every repository and automatically fast-forwarded from its remote default branch when clean. Proposals default here.
@@ -24,22 +26,27 @@ The two prompt indexes share `maxSummaryChars`; the project store keeps at least
 
 ```
 src/
-  index.ts        Plugin entry point — default export { id, server, setup }
-  plugin.ts       server (V1) + setup (V2) hooks, config resolution, wiring
-  tools.ts        Six memory tools (the LLM calls these; propose-only)
-  storage.ts      Paths, frontmatter↔Memory mapping, read/write, id generation
-  stores.ts       Global/project store resolution, scope defaults, degradation
-  projectStore.ts Persistent plugin-managed project worktree, refresh transaction, access lease
-  frontmatter.ts  Hand-rolled YAML frontmatter parse/serialize (zero-dependency)
-  summary.ts      Prompt-index builder and the injected system-prompt block
-  migrate.ts      Legacy MEMORY.md → per-file migration (idempotent)
-  audit.ts        Model-judged semantic audit (prompt, parse, guards) + scheduler
-  auditAgent.ts   Registers the restricted `memory-audit` subagent
-  bot.ts          The bot: turns staged proposals into PRs (git/gh)
-  prompt.ts       Shared memory-writing policy and behavior examples
-  secret.ts       Credential-pattern scanning that blocks secret-bearing writes
-  logging.ts      Append-only operation log
-  types.ts        Memory, PluginConfig, RetiredReason, Intent types
+  index.ts            Plugin entry point — default export { id, server, setup }
+  plugin.ts           server (V1) + setup (V2) hooks, config resolution, wiring
+  tools.ts            Six memory tools (the LLM calls these; propose-only)
+  readMemory.ts       Shared read-only memory query/formatting used by tools and MCP
+  hook.ts             Antigravity SessionStart hook CLI (`opencode-memory-hook`)
+  mcp.ts              Antigravity read-only Stdio MCP server (`opencode-memory-mcp`)
+  standaloneConfig.ts Standalone config/env resolution for non-OpenCode entrypoints
+  storage.ts          Paths, frontmatter↔Memory mapping, read/write, id generation
+  stores.ts           Global/project store resolution, scope defaults, degradation
+  projectStore.ts     Persistent plugin-managed project worktree, refresh transaction, access lease
+  publishState.ts     Per-store publish status tracking
+  frontmatter.ts      Hand-rolled YAML frontmatter parse/serialize (zero-dependency)
+  summary.ts          Prompt-index builder and the injected system-prompt block
+  migrate.ts          Legacy MEMORY.md → per-file migration (idempotent)
+  audit.ts            Model-judged semantic audit (prompt, parse, guards) + scheduler
+  auditAgent.ts       Registers the restricted `memory-audit` subagent
+  bot.ts              The bot: turns staged proposals into PRs (git/gh)
+  prompt.ts           Shared memory-writing policy and behavior examples
+  secret.ts           Credential-pattern scanning that blocks secret-bearing writes
+  logging.ts          Append-only operation log
+  types.ts            Memory, PluginConfig, RetiredReason, Intent types
 ```
 
 Machine-local / workflow files:
@@ -113,6 +120,17 @@ The `experimental.chat.system.transform` (V1) / `context` (V2) hook runs before 
 - the complete writing policy (see `prompt.ts`), including the store-choice rule, granularity/title-coherence rules and few-shot examples.
 
 Full bodies load only on demand via `memory_read`. Nothing is written: the index is recomputed every time, so it always matches merged truth.
+
+## Antigravity Integration (Read-Only)
+
+Two standalone bin entrypoints — `opencode-memory-hook` (`src/hook.ts`) and `opencode-memory-mcp` (`src/mcp.ts`) — let Google Antigravity read the same global and managed project stores as OpenCode. Full architecture, configuration, and edge cases live in [DESIGN-ANTIGRAVITY-READ.md](DESIGN-ANTIGRAVITY-READ.md); end-user setup lives in [docs/antigravity.md](docs/antigravity.md).
+
+Invariants to preserve when touching shared store, read, or logging code:
+
+- **Read-only boundary**: Only index injection and `memory_read` are exposed. Do not add write/propose tools or background audit to the Antigravity entrypoints, and keep write-policy instructions out of the read-only prompt framing.
+- **Decoupled from OpenCode**: Standalone entrypoints must not import `@opencode-ai/plugin` or depend on the OpenCode host runtime.
+- **Non-blocking startup**: `SessionStart` reads local stores immediately under the cross-process store lease and offloads remote Git refreshes to a detached background child process. Never block hook startup on network fetches, and always fail open on store errors.
+- **Clean stdout**: Both `hook.ts` and `mcp.ts` speak JSON / JSON-RPC over `stdout`. Never write diagnostic logs to `stdout`.
 
 ## Configuration
 

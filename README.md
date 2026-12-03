@@ -4,7 +4,7 @@
 
 [![npm version](https://img.shields.io/npm/v/@chncaesar/opencode-plugin-memory)](https://www.npmjs.com/package/@chncaesar/opencode-plugin-memory)
 
-PR-gated persistent memory for [OpenCode](https://opencode.ai): global knowledge that follows you into every repository, plus a per-repository store that travels with the project. The LLM proposes durable knowledge; a human approves it by merging a pull request before it becomes shared truth. No cloud dependency, no vector database.
+PR-gated persistent memory for [OpenCode](https://opencode.ai) (with read-only support for Google Antigravity): global knowledge that follows you into every repository, plus a per-repository store that travels with the project. The LLM proposes durable knowledge; a human approves it by merging a pull request before it becomes shared truth. No cloud dependency, no vector database.
 
 > **Full user guide: <https://chncaesar.github.io/opencode-plugin-memory/>**
 > Installation options, all configuration parameters, the bot, background audit, and troubleshooting live there. This README covers only the essentials.
@@ -42,6 +42,8 @@ opencode plugin add @chncaesar/opencode-plugin-memory@latest
 This plugin supports OpenCode 2.x only. See the [user guide](https://chncaesar.github.io/opencode-plugin-memory/) for manual config entries, local-clone installs, and all plugin options.
 
 Global memory is optional. Create a private repository, clone it where the plugin expects it, and the next session finds it without a restart. The user guide above covers the folder layout.
+
+Also using Google Antigravity? You can read the exact same global and project memories in Antigravity (read-only, via a session-start hook and local MCP server). See [Use memories in Antigravity](https://chncaesar.github.io/opencode-plugin-memory/antigravity.html) in the user guide for setup instructions.
 
 ## Development
 
