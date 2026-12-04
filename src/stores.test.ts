@@ -225,6 +225,7 @@ describe("resolveStores: Git project", () => {
       await defaultGitRun(["commit", "-qm", "init"], publisher)
       await defaultGitRun(["branch", "-M", "main"], publisher)
       await defaultGitRun(["push", "-q", "-u", "origin", "main"], publisher)
+      await defaultGitRun(["symbolic-ref", "HEAD", "refs/heads/main"], remote)
 
       await defaultGitRun(["clone", "-q", remote, globalClone], root)
       await fs.mkdir(path.join(globalClone, ".memory", "staging"), { recursive: true })
@@ -275,6 +276,7 @@ describe("resolveStores: Git project", () => {
       await defaultGitRun(["commit", "-qm", "init"], publisher)
       await defaultGitRun(["branch", "-M", "main"], publisher)
       await defaultGitRun(["push", "-q", "-u", "origin", "main"], publisher)
+      await defaultGitRun(["symbolic-ref", "HEAD", "refs/heads/main"], remote)
 
       await defaultGitRun(["clone", "-q", remote, globalClone], root)
 

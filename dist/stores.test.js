@@ -199,6 +199,7 @@ describe("resolveStores: Git project", () => {
             await defaultGitRun(["commit", "-qm", "init"], publisher);
             await defaultGitRun(["branch", "-M", "main"], publisher);
             await defaultGitRun(["push", "-q", "-u", "origin", "main"], publisher);
+            await defaultGitRun(["symbolic-ref", "HEAD", "refs/heads/main"], remote);
             await defaultGitRun(["clone", "-q", remote, globalClone], root);
             await fs.mkdir(path.join(globalClone, ".memory", "staging"), { recursive: true });
             await fs.writeFile(path.join(globalClone, ".memory", "staging", "mem-staged99.md"), "staged\n", "utf8");
@@ -242,6 +243,7 @@ describe("resolveStores: Git project", () => {
             await defaultGitRun(["commit", "-qm", "init"], publisher);
             await defaultGitRun(["branch", "-M", "main"], publisher);
             await defaultGitRun(["push", "-q", "-u", "origin", "main"], publisher);
+            await defaultGitRun(["symbolic-ref", "HEAD", "refs/heads/main"], remote);
             await defaultGitRun(["clone", "-q", remote, globalClone], root);
             // Advance upstream and make a local tracked edit in the global clone.
             await fs.writeFile(path.join(publisher, "memory", "active", "mem-gggg0002.md"), "---\nid: mem-gggg0002\ntitle: Upstream addition\n---\nbody\n", "utf8");
