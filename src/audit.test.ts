@@ -8,6 +8,7 @@ import {
   buildAuditPrompt,
   auditFailureHint,
   auditWarning,
+  AuditBusyError,
   chatCompletionsUrl,
   createAuditScheduler,
   createHttpModelCall,
@@ -19,6 +20,7 @@ import {
   orderBySimilarity,
   resolveSecretValue,
   runAudit,
+  serializeModelCall,
   splitIntoBatches,
   type ModelCall,
 } from "./audit.js"
@@ -282,6 +284,38 @@ describe("createAuditScheduler", () => {
       await sch.settled()
       assert.equal(calls, 0)
     })
+  })
+})
+
+describe("serializeModelCall", () => {
+  it("runs queued calls one at a time and gives each caller its own result", async () => {
+    let running = 0
+    let maxRunning = 0
+    const call: ModelCall = async (_system, prompt) => {
+      running++
+      maxRunning = Math.max(maxRunning, running)
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        return prompt.toUpperCase()
+      } finally {
+        running--
+      }
+    }
+    const queued = serializeModelCall(call)
+    const results = await Promise.all([queued("s", "one"), queued("s", "two"), queued("s", "three")])
+    assert.deepEqual(results, ["ONE", "TWO", "THREE"])
+    assert.equal(maxRunning, 1)
+  })
+
+  it("a failed call does not poison the calls queued behind it", async () => {
+    let calls = 0
+    const queued = serializeModelCall(async () => {
+      calls++
+      if (calls === 1) throw new Error("provider down")
+      return "ok"
+    })
+    await assert.rejects(() => queued("s", "p"), /provider down/)
+    assert.equal(await queued("s", "p"), "ok")
   })
 })
 
@@ -581,6 +615,22 @@ describe("audit failure visibility", () => {
         notify: () => { throw new Error("no tui") },
       })
       assert.equal(out, "failed")
+    })
+  })
+
+  it("treats an unsettled previous request as a skip, never as a failure", async () => {
+    await withDir(async (dir) => {
+      await seed(dir, mem("mem-aaaa0001", "A"), mem("mem-bbbb0002", "B"))
+      const notices: string[] = []
+      const out = await runAudit({
+        directory: dir, config: cfg(), logger: quietLogger, now: () => NOW,
+        call: async () => { throw new AuditBusyError() },
+        notify: (m) => void notices.push(m),
+      })
+      assert.equal(out, "skipped-busy")
+      assert.deepEqual(notices, [])
+      assert.equal(await auditWarning(dir, cfg()), null)
+      assert.match((await describeAuditStatus(dir, cfg())).join("\n"), /Not run yet/)
     })
   })
 

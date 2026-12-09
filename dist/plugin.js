@@ -5,7 +5,7 @@ import { listStagedProposals } from "./storage.js";
 import { availableStores, resolveStores, withStoreAccess } from "./stores.js";
 import { createLogger } from "./logging.js";
 import { hasLegacyMemorySource, migrateProjectMemory } from "./migrate.js";
-import { auditWarning, createAuditScheduler, createHttpModelCall, createSdkModelCall, } from "./audit.js";
+import { auditWarning, AuditBusyError, createAuditScheduler, createHttpModelCall, createSdkModelCall, serializeModelCall, } from "./audit.js";
 import { registerAuditAgent } from "./auditAgent.js";
 import { publishWarning } from "./publishState.js";
 import { tool } from "@opencode-ai/plugin/tool";
@@ -92,16 +92,20 @@ export function parseAuditProvider(raw) {
  * Pick the model call the audit will use: a direct provider call when one is
  * configured, a clear failure when the configuration is unusable, otherwise the
  * host-mediated call.
+ *
+ * Every store scheduler created by `server`/`setup` shares this one call, so it
+ * is serialized here: the global and project audits queue their model requests
+ * instead of colliding with the single-flight guard (see serializeModelCall).
  */
 export function resolveAuditCall(config, hostCall) {
-    if (config.auditProvider)
-        return createHttpModelCall(config.auditProvider);
-    if (config.auditProviderError) {
-        return async () => {
-            throw new Error(`audit: ${config.auditProviderError}`);
-        };
-    }
-    return hostCall;
+    const call = config.auditProvider
+        ? createHttpModelCall(config.auditProvider)
+        : config.auditProviderError
+            ? async () => {
+                throw new Error(`audit: ${config.auditProviderError}`);
+            }
+            : hostCall;
+    return serializeModelCall(call);
 }
 /**
  * Build the block injected into every system prompt: the index derived from
@@ -301,7 +305,7 @@ export function createV2ModelCall(generate, model, timeoutMs = V2_AUDIT_TIMEOUT_
     let inFlight = null;
     return async (system, prompt) => {
         if (inFlight)
-            throw new Error("audit: the previous model call is still running; not starting another");
+            throw new AuditBusyError();
         const controller = new AbortController();
         const started = generate({ prompt: `${system}\n\n${prompt}`, ...(model ? { model } : {}) }, { signal: controller.signal });
         const settled = started.then(() => undefined, () => undefined);

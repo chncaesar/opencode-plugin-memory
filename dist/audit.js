@@ -252,6 +252,39 @@ export function activeHash(memories) {
     return crypto.createHash("sha1").update(parts.join("\n")).digest("hex");
 }
 /**
+ * The previous model request has not settled yet, so starting another would
+ * overlap it — a timed-out request whose host keeps running after the abort.
+ * This is the single-flight guard speaking, not the provider: callers must treat
+ * it as "wait and retry", never as a failed audit.
+ */
+export class AuditBusyError extends Error {
+    constructor() {
+        super("audit: the previous model call is still running; not starting another");
+        this.name = "AuditBusyError";
+    }
+}
+/**
+ * Serialize model calls through one channel.
+ *
+ * The global and project audits run on independent schedulers, so both can
+ * reach the same `ModelCall` at the same moment. Untreated, the second call
+ * meets the single-flight guard and the store it belongs to records a provider
+ * failure it never had — a warning that then follows the user around. Queueing
+ * turns that race into a wait instead.
+ *
+ * The queue is a promise chain that never rejects, so a failed or timed-out call
+ * releases the next one rather than wedging the channel.
+ */
+export function serializeModelCall(call) {
+    let tail = Promise.resolve();
+    return (system, prompt) => {
+        const run = () => call(system, prompt);
+        const result = tail.then(run, run);
+        tail = result.then(() => undefined, () => undefined);
+        return result;
+    };
+}
+/**
  * Run one audit if the guards allow it. Never throws. Guards, in order:
  * enabled, at least two active entries, entries changed
  * since the last completed audit, minimum interval since the last attempt.
@@ -308,6 +341,14 @@ export async function runAudit(deps) {
                 reply = await call(AUDIT_SYSTEM_PROMPT, prompt);
             }
             catch (err) {
+                // A busy channel is a wait, not a fault: a previous request (possibly
+                // timed out and still running on the host) has not settled. Record
+                // nothing, so the next idle retries silently instead of warning the user
+                // about a failure that never happened.
+                if (err instanceof AuditBusyError) {
+                    await safeLogInfo(logger, "skipped: the previous model call has not settled yet");
+                    return "skipped-busy";
+                }
                 await recordFailure(deps, messageOf(err), now());
                 await safeLogError(logger, err);
                 return "failed";
@@ -649,7 +690,7 @@ export function createHttpModelCall(provider, timeoutMs = AUDIT_TIMEOUT_MS) {
     let inFlight = null;
     return async (system, prompt) => {
         if (inFlight)
-            throw new Error("audit: the previous model call is still running; not starting another");
+            throw new AuditBusyError();
         const controller = new AbortController();
         const started = (async () => {
             const apiKey = await resolveSecretValue(provider.apiKey);

@@ -22,6 +22,10 @@ export declare function parseAuditProvider(raw: unknown): {
  * Pick the model call the audit will use: a direct provider call when one is
  * configured, a clear failure when the configuration is unusable, otherwise the
  * host-mediated call.
+ *
+ * Every store scheduler created by `server`/`setup` shares this one call, so it
+ * is serialized here: the global and project audits queue their model requests
+ * instead of colliding with the single-flight guard (see serializeModelCall).
  */
 export declare function resolveAuditCall(config: PluginConfig, hostCall: ModelCall): ModelCall;
 /**

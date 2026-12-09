@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "fs/promises";
 import os from "os";
 import path from "path";
-import { activeHash, buildAuditPrompt, auditFailureHint, auditWarning, chatCompletionsUrl, createAuditScheduler, createHttpModelCall, describeAuditStatus, looksLikeContextOverflow, looksLikeCredentialProblem, parseAuditResponse, relationToReason, orderBySimilarity, resolveSecretValue, runAudit, splitIntoBatches, } from "./audit.js";
+import { activeHash, buildAuditPrompt, auditFailureHint, auditWarning, AuditBusyError, chatCompletionsUrl, createAuditScheduler, createHttpModelCall, describeAuditStatus, looksLikeContextOverflow, looksLikeCredentialProblem, parseAuditResponse, relationToReason, orderBySimilarity, resolveSecretValue, runAudit, serializeModelCall, splitIntoBatches, } from "./audit.js";
 import { activeDir, listStagedProposals, writeMemoryFile } from "./storage.js";
 import { DEFAULT_CONFIG } from "./types.js";
 const quietLogger = { async info() { }, async error() { } };
@@ -236,6 +236,38 @@ describe("createAuditScheduler", () => {
             await sch.settled();
             assert.equal(calls, 0);
         });
+    });
+});
+describe("serializeModelCall", () => {
+    it("runs queued calls one at a time and gives each caller its own result", async () => {
+        let running = 0;
+        let maxRunning = 0;
+        const call = async (_system, prompt) => {
+            running++;
+            maxRunning = Math.max(maxRunning, running);
+            try {
+                await new Promise((resolve) => setTimeout(resolve, 5));
+                return prompt.toUpperCase();
+            }
+            finally {
+                running--;
+            }
+        };
+        const queued = serializeModelCall(call);
+        const results = await Promise.all([queued("s", "one"), queued("s", "two"), queued("s", "three")]);
+        assert.deepEqual(results, ["ONE", "TWO", "THREE"]);
+        assert.equal(maxRunning, 1);
+    });
+    it("a failed call does not poison the calls queued behind it", async () => {
+        let calls = 0;
+        const queued = serializeModelCall(async () => {
+            calls++;
+            if (calls === 1)
+                throw new Error("provider down");
+            return "ok";
+        });
+        await assert.rejects(() => queued("s", "p"), /provider down/);
+        assert.equal(await queued("s", "p"), "ok");
     });
 });
 describe("batching", () => {
@@ -514,6 +546,21 @@ describe("audit failure visibility", () => {
                 notify: () => { throw new Error("no tui"); },
             });
             assert.equal(out, "failed");
+        });
+    });
+    it("treats an unsettled previous request as a skip, never as a failure", async () => {
+        await withDir(async (dir) => {
+            await seed(dir, mem("mem-aaaa0001", "A"), mem("mem-bbbb0002", "B"));
+            const notices = [];
+            const out = await runAudit({
+                directory: dir, config: cfg(), logger: quietLogger, now: () => NOW,
+                call: async () => { throw new AuditBusyError(); },
+                notify: (m) => void notices.push(m),
+            });
+            assert.equal(out, "skipped-busy");
+            assert.deepEqual(notices, []);
+            assert.equal(await auditWarning(dir, cfg()), null);
+            assert.match((await describeAuditStatus(dir, cfg())).join("\n"), /Not run yet/);
         });
     });
     it("an unusable model reply is recorded as a failure too", async () => {

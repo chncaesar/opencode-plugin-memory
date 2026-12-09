@@ -37,7 +37,31 @@ export declare function relationToReason(relation: AuditFinding["relation"]): Re
 export declare function activeHash(memories: Memory[]): string;
 /** Sends system + user text to a model and returns the reply text. Throws on failure. */
 export type ModelCall = (system: string, prompt: string) => Promise<string>;
-export type AuditOutcome = "disabled" | "skipped-unchanged" | "skipped-interval" | "skipped-too-few" | "discarded-changed" | "failed" | "done";
+/**
+ * The previous model request has not settled yet, so starting another would
+ * overlap it — a timed-out request whose host keeps running after the abort.
+ * This is the single-flight guard speaking, not the provider: callers must treat
+ * it as "wait and retry", never as a failed audit.
+ */
+export declare class AuditBusyError extends Error {
+    constructor();
+}
+/**
+ * Serialize model calls through one channel.
+ *
+ * The global and project audits run on independent schedulers, so both can
+ * reach the same `ModelCall` at the same moment. Untreated, the second call
+ * meets the single-flight guard and the store it belongs to records a provider
+ * failure it never had — a warning that then follows the user around. Queueing
+ * turns that race into a wait instead.
+ *
+ * The queue is a promise chain that never rejects, so a failed or timed-out call
+ * releases the next one rather than wedging the channel.
+ */
+export declare function serializeModelCall(call: ModelCall): ModelCall;
+export type AuditOutcome = "disabled" | "skipped-unchanged" | "skipped-interval" | "skipped-too-few"
+/** Another model request is still unsettled; this run did not start. Not a failure. */
+ | "skipped-busy" | "discarded-changed" | "failed" | "done";
 export type AuditDeps = {
     directory: string;
     config: PluginConfig;

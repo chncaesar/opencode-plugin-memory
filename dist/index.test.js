@@ -7,6 +7,7 @@ import { createV2ModelCall, pendingPublishNotice, resolveAuditCall, resolveConfi
 import defaultExport from "./index.js";
 import { activeDir, listActiveMemories, stagingDir, writeMemoryFile, writeProposal } from "./storage.js";
 import { recordPublishFailure, recordPublishSuccess } from "./publishState.js";
+import { auditWarning, AuditBusyError, createAuditScheduler, serializeModelCall } from "./audit.js";
 async function withDir(fn) {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "mem-index-"));
     try {
@@ -101,6 +102,79 @@ describe("resolveAuditCall", () => {
     it("fails with the configuration error rather than falling back to the host", async () => {
         const call = resolveAuditCall(resolveConfig({ auditProvider: { baseUrl: "https://x.test" } }), hostCall);
         await assert.rejects(() => call("s", "p"), /missing apiKey, model/);
+    });
+});
+describe("shared audit model channel (global + project store)", () => {
+    it("two store audits sharing one call run one at a time and neither records a busy failure", async () => {
+        const roots = [
+            await fs.mkdtemp(path.join(os.tmpdir(), "mem-channel-a-")),
+            await fs.mkdtemp(path.join(os.tmpdir(), "mem-channel-b-")),
+        ];
+        try {
+            for (const root of roots) {
+                await writeMemoryFile(activeDir(root), { id: "mem-aaaa0001", title: "Rule A", body: "a", proposedAt: "2026-01-01" });
+                await writeMemoryFile(activeDir(root), { id: "mem-bbbb0002", title: "Rule B", body: "b", proposedAt: "2026-01-01" });
+            }
+            let running = 0;
+            let maxRunning = 0;
+            let launches = 0;
+            let signalFirstStart;
+            const firstStarted = new Promise((resolve) => {
+                signalFirstStart = resolve;
+            });
+            const config = resolveConfig(PROJECT_ONLY);
+            const call = resolveAuditCall(config, createV2ModelCall(async () => {
+                launches++;
+                if (launches === 1)
+                    signalFirstStart();
+                running++;
+                maxRunning = Math.max(maxRunning, running);
+                try {
+                    await new Promise((r) => setTimeout(r, 20));
+                    return { text: JSON.stringify({ findings: [] }) };
+                }
+                finally {
+                    running--;
+                }
+            }, undefined, 5000));
+            const quiet = { async info() { }, async error() { } };
+            const schedulers = roots.map((root) => createAuditScheduler({ directory: root, config, logger: quiet, call, now: () => new Date("2026-11-01T00:00:00Z") }, new Set()));
+            schedulers[0].onSessionIdle("s1");
+            await firstStarted;
+            schedulers[1].onSessionIdle("s1");
+            await Promise.all(schedulers.map((s) => s.settled()));
+            assert.equal(maxRunning, 1, "the two stores must never call the model at the same time");
+            for (const root of roots) {
+                const state = JSON.parse(await fs.readFile(path.join(root, ".memory", "audit-state.json"), "utf8"));
+                assert.equal(state.lastOutcome, "done");
+                assert.equal(await auditWarning(root, config), null);
+            }
+        }
+        finally {
+            await Promise.all(roots.map((root) => fs.rm(root, { recursive: true, force: true })));
+        }
+    });
+    it("keeps the single-flight guard after a timeout, then lets the queued work run", async () => {
+        let launches = 0;
+        let releaseFirst;
+        const firstRequest = new Promise((resolve) => {
+            releaseFirst = () => resolve({ text: JSON.stringify({ findings: [] }) });
+        });
+        const call = serializeModelCall(createV2ModelCall(() => {
+            launches++;
+            return launches === 1 ? firstRequest : Promise.resolve({ text: JSON.stringify({ findings: [] }) });
+        }, undefined, 20));
+        // The timeout is still a real failure for the caller that hit it.
+        await assert.rejects(() => call("s", "p"), /timed out/);
+        // The timed-out request is unsettled on the host: a queued call must not start
+        // a second request, and it must say so in a way the audit can classify.
+        await assert.rejects(() => call("s", "p"), (err) => err instanceof AuditBusyError);
+        assert.equal(launches, 1);
+        // Once the host request settles, the channel resumes instead of staying wedged.
+        releaseFirst();
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(await call("s", "p"), JSON.stringify({ findings: [] }));
+        assert.equal(launches, 2);
     });
 });
 describe("V2 model call (timeout, abort signal and the no-overlap guard)", () => {

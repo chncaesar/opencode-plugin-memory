@@ -8,9 +8,11 @@ import { createLogger, type Logger } from "./logging.js"
 import { hasLegacyMemorySource, migrateProjectMemory } from "./migrate.js"
 import {
   auditWarning,
+  AuditBusyError,
   createAuditScheduler,
   createHttpModelCall,
   createSdkModelCall,
+  serializeModelCall,
   type AuditClient,
   type ModelCall,
 } from "./audit.js"
@@ -115,15 +117,20 @@ export function parseAuditProvider(raw: unknown): { provider?: AuditProvider; er
  * Pick the model call the audit will use: a direct provider call when one is
  * configured, a clear failure when the configuration is unusable, otherwise the
  * host-mediated call.
+ *
+ * Every store scheduler created by `server`/`setup` shares this one call, so it
+ * is serialized here: the global and project audits queue their model requests
+ * instead of colliding with the single-flight guard (see serializeModelCall).
  */
 export function resolveAuditCall(config: PluginConfig, hostCall: ModelCall): ModelCall {
-  if (config.auditProvider) return createHttpModelCall(config.auditProvider)
-  if (config.auditProviderError) {
-    return async () => {
-      throw new Error(`audit: ${config.auditProviderError}`)
-    }
-  }
-  return hostCall
+  const call: ModelCall = config.auditProvider
+    ? createHttpModelCall(config.auditProvider)
+    : config.auditProviderError
+      ? async () => {
+          throw new Error(`audit: ${config.auditProviderError}`)
+        }
+      : hostCall
+  return serializeModelCall(call)
 }
 
 /**
@@ -368,7 +375,7 @@ export function createV2ModelCall(
 ): ModelCall {
   let inFlight: Promise<void> | null = null
   return async (system, prompt) => {
-    if (inFlight) throw new Error("audit: the previous model call is still running; not starting another")
+    if (inFlight) throw new AuditBusyError()
 
     const controller = new AbortController()
     const started = generate({ prompt: `${system}\n\n${prompt}`, ...(model ? { model } : {}) }, { signal: controller.signal })
