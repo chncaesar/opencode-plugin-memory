@@ -1,10 +1,14 @@
 name: CI
 
+# `release/vX.Y.Z` is included because the release flow commits the version bump
+# on that branch and then requires a real CI result for the exact branch head.
+# Without it, that commit has no CI record at all and the release gate can only
+# be waived.
 on:
   push:
-    branches: [main]
+    branches: [main, 'release/**']
   pull_request:
-    branches: [main]
+    branches: [main, 'release/**']
 
 permissions:
   contents: read
