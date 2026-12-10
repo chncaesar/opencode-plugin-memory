@@ -32,7 +32,8 @@
   "bin": {
     "opencode-memory-bot": "./dist/bot.js",
     "opencode-memory-hook": "./dist/hook.js",
-    "opencode-memory-mcp": "./dist/mcp.js"
+    "opencode-memory-mcp": "./dist/mcp.js",
+    "opencode-memory-setup": "./dist/setup.js"
   },
   "exports": {
     ".": "./dist/index.js"

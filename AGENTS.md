@@ -32,6 +32,7 @@ src/
   readMemory.ts       Shared read-only memory query/formatting used by tools and MCP
   hook.ts             Antigravity SessionStart hook CLI (`opencode-memory-hook`)
   mcp.ts              Antigravity read-only Stdio MCP server (`opencode-memory-mcp`)
+  setup.ts            `opencode-memory-setup antigravity`: writes absolute-path hook/MCP entries into ~/.gemini/config (bare command names fail under GUI-launched Antigravity)
   standaloneConfig.ts Standalone config/env resolution for non-OpenCode entrypoints
   storage.ts          Paths, frontmatter↔Memory mapping, read/write, id generation
   stores.ts           Global/project store resolution, scope defaults, degradation

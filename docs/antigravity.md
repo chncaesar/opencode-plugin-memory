@@ -17,34 +17,19 @@ Antigravity integration is **read-only**. Antigravity can see active memory titl
 npm install -g @chncaesar/opencode-plugin-memory@latest
 ```
 
-2. Add the session-start hook to `~/.gemini/config/hooks.json` so every new Antigravity session receives your active memory index automatically:
+2. Run the setup command:
 
-```json
-{
-  "opencode-memory": {
-    "SessionStart": [
-      {
-        "type": "command",
-        "command": "opencode-memory-hook"
-      }
-    ]
-  }
-}
+```bash
+opencode-memory-setup antigravity
 ```
 
-3. Add the read-only MCP server to `~/.gemini/config/mcp_config.json` so Antigravity can load full memory bodies when a title looks relevant:
+3. Fully quit and reopen Antigravity, then start a new session.
 
-```json
-{
-  "mcpServers": {
-    "opencode-memory": {
-      "command": "opencode-memory-mcp"
-    }
-  }
-}
-```
+The command adds an `opencode-memory` entry to `~/.gemini/config/hooks.json` (the session-start index) and to `~/.gemini/config/mcp_config.json` (on-demand reading of full memories). It leaves every other entry in those files untouched and saves the previous file as `.bak` before changing it. Running it again is safe.
 
-If you already have other hooks or MCP servers configured, merge these entries into your existing files instead of replacing them.
+Use `--dry-run` to see what would change without writing anything. If you moved the global store, add `--env OPENCODE_MEMORY_GLOBAL_PATH=/your/path` (repeat `--env` for other [optional settings](#optional-settings)).
+
+The command writes the full path of the `node` that runs it and of the installed package, because Antigravity opened from the Dock or a launcher does not see your terminal's `PATH` and cannot find bare command names such as `opencode-memory-hook`. If you switch Node versions (for example with nvm) or reinstall the package, run the command again.
 
 ## What happens automatically
 
@@ -73,8 +58,15 @@ Both commands use the same defaults as OpenCode (see [Configure]({% link configu
 
 ## Upgrading
 
-Because `opencode-memory-hook` and `opencode-memory-mcp` come from the global npm install, upgrade them with the same command you use for the bot:
+Because the hook and the MCP server come from the global npm install, upgrade them with the same command you use for the bot, then run setup again and restart Antigravity:
 
 ```bash
 npm install -g @chncaesar/opencode-plugin-memory@latest
+opencode-memory-setup antigravity
 ```
+
+## Known limitations
+
+- The setup command supports macOS and Linux. On Windows, configure the two files by hand.
+- On Linux the configuration location (`~/.gemini/config/`) comes from Antigravity's documentation and has not been tested on a Linux machine.
+- Setup refuses to run from a temporary `npx` copy, because npm deletes that copy later. Install the package globally first.
