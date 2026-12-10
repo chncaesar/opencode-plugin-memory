@@ -696,7 +696,8 @@ describe("direct provider call (auditProvider)", () => {
             }, undefined, { onUsage: (u) => void usages.push(u) });
             await openaiCall("s", "u");
             const body = JSON.parse(String(stub.calls[0].init.body));
-            assert.equal(body.max_tokens, 1024);
+            assert.equal(body.max_tokens, undefined);
+            assert.equal(body.max_completion_tokens, 1024);
             assert.equal(body.thinking, undefined);
             assert.equal(body.reasoning_effort, "low");
             assert.equal(usages.length, 1);
@@ -704,6 +705,131 @@ describe("direct provider call (auditProvider)", () => {
             assert.equal(usages[0].completionTokens, 80);
             assert.equal(usages[0].cachedTokens, 750);
             assert.match(formatAuditUsage(usages[0]), /in=1000 \(cached=750, 75%\), out=80/);
+        }
+        finally {
+            stub.restore();
+        }
+    });
+    it("uses max_completion_tokens by default for OpenAI reasoning models and omits limit when maxTokens is 0", async () => {
+        const stub = stubFetch(async () => reply('{"findings":[]}'));
+        try {
+            const reasoningCall = createHttpModelCall({
+                baseUrl: "https://api.openai.com/v1",
+                apiKey: "sk-test",
+                model: "o3-mini",
+            });
+            await reasoningCall("s", "u");
+            const reasoningBody = JSON.parse(String(stub.calls[0].init.body));
+            assert.equal(reasoningBody.max_tokens, undefined);
+            assert.equal(reasoningBody.max_completion_tokens, DEFAULT_AUDIT_MAX_TOKENS);
+            const uncappedCall = createHttpModelCall({
+                baseUrl: "https://api.openai.com/v1",
+                apiKey: "sk-test",
+                model: "gpt-4o-mini",
+                maxTokens: 0,
+            });
+            await uncappedCall("s", "u");
+            const uncappedBody = JSON.parse(String(stub.calls[1].init.body));
+            assert.equal(uncappedBody.max_tokens, undefined);
+            assert.equal(uncappedBody.max_completion_tokens, undefined);
+        }
+        finally {
+            stub.restore();
+        }
+    });
+    it("falls back from max_tokens to max_completion_tokens on HTTP 400 rejection and remembers it", async () => {
+        const stub = stubFetch(async (_url, init) => {
+            const sent = JSON.parse(String(init.body));
+            if (sent.max_tokens !== undefined) {
+                return new Response(JSON.stringify({
+                    error: { message: "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead." },
+                }), { status: 400 });
+            }
+            return reply('{"findings":[]}');
+        });
+        try {
+            const call = createHttpModelCall({
+                baseUrl: "https://corp-gateway.example/v1",
+                apiKey: "sk-test",
+                model: "corp-audit-alias",
+            });
+            assert.equal(await call("s", "u"), '{"findings":[]}');
+            assert.equal(stub.calls.length, 2);
+            assert.equal(JSON.parse(String(stub.calls[0].init.body)).max_tokens, DEFAULT_AUDIT_MAX_TOKENS);
+            assert.equal(JSON.parse(String(stub.calls[1].init.body)).max_completion_tokens, DEFAULT_AUDIT_MAX_TOKENS);
+            assert.equal(JSON.parse(String(stub.calls[1].init.body)).max_tokens, undefined);
+            // Next call goes straight to max_completion_tokens with no retry
+            assert.equal(await call("s", "u2"), '{"findings":[]}');
+            assert.equal(stub.calls.length, 3);
+            assert.equal(JSON.parse(String(stub.calls[2].init.body)).max_completion_tokens, DEFAULT_AUDIT_MAX_TOKENS);
+        }
+        finally {
+            stub.restore();
+        }
+    });
+    it("falls back from max_completion_tokens to max_tokens when a gateway rejects the newer field", async () => {
+        const stub = stubFetch(async (_url, init) => {
+            const sent = JSON.parse(String(init.body));
+            if (sent.max_completion_tokens !== undefined) {
+                return new Response(JSON.stringify({ error: { message: "Unknown parameter: 'max_completion_tokens'" } }), { status: 400 });
+            }
+            return reply('{"findings":[]}');
+        });
+        try {
+            const call = createHttpModelCall({
+                baseUrl: "https://proxy.example/v1",
+                apiKey: "sk-test",
+                model: "custom-model",
+                reasoningEffort: "low",
+            });
+            assert.equal(await call("s", "u"), '{"findings":[]}');
+            assert.equal(stub.calls.length, 2);
+            assert.equal(JSON.parse(String(stub.calls[0].init.body)).max_completion_tokens, DEFAULT_AUDIT_MAX_TOKENS);
+            assert.equal(JSON.parse(String(stub.calls[1].init.body)).max_tokens, DEFAULT_AUDIT_MAX_TOKENS);
+            assert.equal(JSON.parse(String(stub.calls[1].init.body)).max_completion_tokens, undefined);
+            // Subsequent call remembers max_tokens
+            assert.equal(await call("s", "u2"), '{"findings":[]}');
+            assert.equal(stub.calls.length, 3);
+            assert.equal(JSON.parse(String(stub.calls[2].init.body)).max_tokens, DEFAULT_AUDIT_MAX_TOKENS);
+        }
+        finally {
+            stub.restore();
+        }
+    });
+    it("omits thinking by default for DeepSeek models on third-party gateways, unless explicitly configured", async () => {
+        const stub = stubFetch(async () => reply('{"findings":[]}'));
+        try {
+            const proxyDefault = createHttpModelCall({
+                baseUrl: "https://openrouter.ai/api/v1",
+                apiKey: "sk-test",
+                model: "deepseek/deepseek-v3",
+            });
+            await proxyDefault("s", "u");
+            assert.equal(JSON.parse(String(stub.calls[0].init.body)).thinking, undefined);
+            const proxyExplicit = createHttpModelCall({
+                baseUrl: "https://openrouter.ai/api/v1",
+                apiKey: "sk-test",
+                model: "deepseek/deepseek-v3",
+                thinking: false,
+            });
+            await proxyExplicit("s", "u");
+            assert.deepEqual(JSON.parse(String(stub.calls[1].init.body)).thinking, { type: "disabled" });
+        }
+        finally {
+            stub.restore();
+        }
+    });
+    it("reports a clear truncation error when finish_reason is length", async () => {
+        const stub = stubFetch(async () => new Response(JSON.stringify({
+            choices: [{ finish_reason: "length", message: { content: '{"findings":[{"retire":' } }],
+        }), { status: 200 }));
+        try {
+            const call = createHttpModelCall({
+                baseUrl: "https://api.openai.com/v1",
+                apiKey: "sk-test",
+                model: "gpt-4o-mini",
+            });
+            await assert.rejects(() => call("s", "u"), /truncated at the output token limit.*auditProvider\.maxTokens/i);
         }
         finally {
             stub.restore();

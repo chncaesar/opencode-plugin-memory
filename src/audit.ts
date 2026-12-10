@@ -805,13 +805,42 @@ export function formatAuditUsage(usage: AuditUsage): string {
   return parts.join(", ")
 }
 
-function isDeepSeekProvider(provider: AuditProvider): boolean {
-  if (provider.model.toLowerCase().includes("deepseek")) return true
+function isOfficialDeepSeekEndpoint(provider: AuditProvider): boolean {
   try {
-    return new URL(provider.baseUrl.trim()).hostname.toLowerCase().includes("deepseek")
+    const host = new URL(provider.baseUrl.trim()).hostname.toLowerCase()
+    return host === "deepseek.com" || host.endsWith(".deepseek.com")
   } catch {
-    return provider.baseUrl.toLowerCase().includes("deepseek")
+    return false
   }
+}
+
+type TokenLimitField = "max_tokens" | "max_completion_tokens"
+
+const MAX_COMPLETION_TOKENS_MODEL_RE = /(?:^|\/)(?:o1|o3|o4|gpt-5)(?:[-.]|$)/i
+
+function usesMaxCompletionTokensByDefault(provider: AuditProvider): boolean {
+  if (provider.reasoningEffort !== undefined) return true
+  return MAX_COMPLETION_TOKENS_MODEL_RE.test(provider.model.trim())
+}
+
+function fallbackTokenLimitField(
+  status: number,
+  body: string,
+  attempted: TokenLimitField,
+): TokenLimitField | null {
+  if (status !== 400 && status !== 422) return null
+  const lower = body.toLowerCase()
+  const isParamRejection = /unsupported|not supported|unknown|unrecognized|extra_forbidden|invalid/.test(lower)
+  if (attempted === "max_tokens") {
+    if (lower.includes("max_tokens") && (lower.includes("max_completion_tokens") || isParamRejection)) {
+      return "max_completion_tokens"
+    }
+    return null
+  }
+  if (lower.includes("max_completion_tokens") && (lower.includes("max_tokens") || isParamRejection)) {
+    return "max_tokens"
+  }
+  return null
 }
 
 /**
@@ -830,6 +859,9 @@ export function createHttpModelCall(
 ): ModelCall {
   const url = chatCompletionsUrl(provider.baseUrl)
   let inFlight: Promise<void> | null = null
+  let tokenLimitField: TokenLimitField = usesMaxCompletionTokensByDefault(provider)
+    ? "max_completion_tokens"
+    : "max_tokens"
 
   return async (system, prompt) => {
     if (inFlight) throw new AuditBusyError()
@@ -848,33 +880,54 @@ export function createHttpModelCall(
         // for endpoints that authenticate with something other than a bearer token.
         for (const [name, value] of Object.entries(provider.headers ?? {})) headers.set(name, value)
 
-        const payload: Record<string, unknown> = {
-          model: provider.model,
-          messages: [
-            { role: "system", content: system },
-            { role: "user", content: prompt },
-          ],
-          stream: false,
-          max_tokens: provider.maxTokens ?? DEFAULT_AUDIT_MAX_TOKENS,
-        }
-        if (provider.thinking === false || (provider.thinking === undefined && isDeepSeekProvider(provider))) {
-          payload["thinking"] = { type: "disabled" }
-        } else if (provider.thinking === true) {
-          payload["thinking"] = { type: "enabled" }
-        }
-        if (provider.reasoningEffort !== undefined) {
-          payload["reasoning_effort"] = provider.reasoningEffort
+        const maxTokens = provider.maxTokens ?? DEFAULT_AUDIT_MAX_TOKENS
+        const buildPayload = (limitField: TokenLimitField): Record<string, unknown> => {
+          const payload: Record<string, unknown> = {
+            model: provider.model,
+            messages: [
+              { role: "system", content: system },
+              { role: "user", content: prompt },
+            ],
+            stream: false,
+          }
+          if (maxTokens > 0) {
+            payload[limitField] = maxTokens
+          }
+          if (provider.thinking === false || (provider.thinking === undefined && isOfficialDeepSeekEndpoint(provider))) {
+            payload["thinking"] = { type: "disabled" }
+          } else if (provider.thinking === true) {
+            payload["thinking"] = { type: "enabled" }
+          }
+          if (provider.reasoningEffort !== undefined) {
+            payload["reasoning_effort"] = provider.reasoningEffort
+          }
+          return payload
         }
 
-        const res = await fetch(url, {
-          method: "POST",
-          headers,
-          body: JSON.stringify(payload),
-          signal: controller.signal,
-        })
-        const body = await res.text()
-        if (!res.ok) throw new Error(`audit: provider HTTP ${res.status} from ${url}: ${clip(body, 300)}`)
-        const { text, usage } = readCompletionResult(body, url, Math.max(0, Date.now() - startedAt))
+        const send = async (limitField: TokenLimitField): Promise<{ ok: boolean; status: number; body: string }> => {
+          const res = await fetch(url, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(buildPayload(limitField)),
+            signal: controller.signal,
+          })
+          return { ok: res.ok, status: res.status, body: await res.text() }
+        }
+
+        let currentField = tokenLimitField
+        let response = await send(currentField)
+        if (!response.ok && maxTokens > 0) {
+          const nextField = fallbackTokenLimitField(response.status, response.body, currentField)
+          if (nextField) {
+            currentField = nextField
+            tokenLimitField = nextField
+            response = await send(currentField)
+          }
+        }
+        if (!response.ok) {
+          throw new Error(`audit: provider HTTP ${response.status} from ${url}: ${clip(response.body, 300)}`)
+        }
+        const { text, usage } = readCompletionResult(response.body, url, Math.max(0, Date.now() - startedAt))
         if (opts.onUsage) {
           try {
             await opts.onUsage(usage)
@@ -924,7 +977,7 @@ function readCompletionResult(body: string, url: string, durationMs: number): { 
     throw new Error(`audit: provider returned no completion object from ${url}: ${clip(body, 200)}`)
   }
   const obj = parsed as {
-    choices?: Array<{ message?: { content?: unknown } }>
+    choices?: Array<{ finish_reason?: unknown; message?: { content?: unknown } }>
     usage?: {
       prompt_tokens?: unknown
       completion_tokens?: unknown
@@ -946,7 +999,14 @@ function readCompletionResult(body: string, url: string, durationMs: number): { 
     if (cached !== undefined) usage.cachedTokens = cached
   }
 
-  const content = obj.choices?.[0]?.message?.content
+  const choice = obj.choices?.[0]
+  if (choice?.finish_reason === "length") {
+    throw new Error(
+      `audit: provider response was truncated at the output token limit (finish_reason=length) from ${url}. Raise "auditProvider.maxTokens" (or set it to 0 to disable the cap).`,
+    )
+  }
+
+  const content = choice?.message?.content
   if (typeof content === "string" && content.trim().length > 0) return { text: content, usage }
   if (Array.isArray(content)) {
     const joined = content

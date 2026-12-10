@@ -113,8 +113,12 @@ export function parseAuditProvider(raw: unknown): { provider?: AuditProvider; er
     )
     if (entries.length > 0) provider.headers = Object.fromEntries(entries)
   }
-  if (typeof o["maxTokens"] === "number" && Number.isFinite(o["maxTokens"]) && o["maxTokens"] > 0) {
-    provider.maxTokens = Math.floor(o["maxTokens"])
+  if (typeof o["maxTokens"] === "number" && Number.isFinite(o["maxTokens"])) {
+    if (o["maxTokens"] === 0) {
+      provider.maxTokens = 0
+    } else if (Math.floor(o["maxTokens"]) >= 1) {
+      provider.maxTokens = Math.floor(o["maxTokens"])
+    }
   }
   if (typeof o["thinking"] === "boolean") {
     provider.thinking = o["thinking"]
@@ -162,13 +166,20 @@ const backgroundRefreshes = new Set<string>()
 
 /**
  * Trigger a throttled remote refresh in the background without delaying the
- * current turn. Best effort: failures are swallowed and retried on a later turn.
+ * current turn. Best effort: failures are logged and retried on a later turn.
  */
-function triggerBackgroundRefresh(directory: string, config: PluginConfig): void {
+function triggerBackgroundRefresh(directory: string, config: PluginConfig, logger: Logger): void {
   if (backgroundRefreshes.has(directory)) return
   backgroundRefreshes.add(directory)
   void resolveStores(directory, config, { crossProcessThrottle: true })
-    .catch(() => undefined)
+    .then(async (refreshed) => {
+      if (refreshed.projectProblem) {
+        await logger.error("background-refresh", `project store ${refreshed.projectProblem}`)
+      }
+    })
+    .catch(async (err) => {
+      await logger.error("background-refresh", err).catch(() => undefined)
+    })
     .finally(() => {
       backgroundRefreshes.delete(directory)
     })
@@ -178,7 +189,9 @@ function triggerBackgroundRefresh(directory: string, config: PluginConfig): void
  * Build the block injected into every system prompt: the index derived from
  * `memory/active/` (titles and ids only, never full bodies) plus the writing
  * policy. Reads local stores immediately without blocking on remote Git
- * fetches, and triggers a throttled background refresh for subsequent turns.
+ * fetches when already initialized, initializes once synchronously for a
+ * first-time Git repository, and triggers a throttled background refresh for
+ * subsequent turns.
  *
  * This runs inside the system-prompt hook, so it must never throw: an unreadable
  * memory store is a diagnostic, not a reason to break a normal conversation. A
@@ -187,7 +200,15 @@ function triggerBackgroundRefresh(directory: string, config: PluginConfig): void
  */
 async function injectMemoryBlock(directory: string, config: PluginConfig, logger: Logger): Promise<string> {
   try {
-    const stores = await resolveStores(directory, config, { localOnly: true })
+    let stores = await resolveStores(directory, config, { localOnly: true })
+    let refreshedSynchronously = false
+    if (stores.projectProblem === "unavailable") {
+      // First-time repo (managed worktree not initialized yet) or pending recovery:
+      // initialize once synchronously so turn 1 has project memory instead of a
+      // false "unavailable" warning. Subsequent turns hit the fast localOnly path.
+      stores = await resolveStores(directory, config, { crossProcessThrottle: true })
+      refreshedSynchronously = true
+    }
     // Managed Git stores never auto-import a legacy MEMORY.md (it would become
     // false active truth); tell the model it was seen and left untouched.
     const legacyDeferred =
@@ -216,7 +237,9 @@ async function injectMemoryBlock(directory: string, config: PluginConfig, logger
         return [warning, publishFailed, pending].filter((n): n is string => n !== null)
       }),
     )
-    triggerBackgroundRefresh(directory, config)
+    if (!refreshedSynchronously) {
+      triggerBackgroundRefresh(directory, config, logger)
+    }
     const notices: string[] = [block, ...storeNoticeGroups.flat()]
     return notices.join("\n\n")
   } catch (err) {

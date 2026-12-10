@@ -91,12 +91,12 @@ export type AuditProvider = {
   model: string
   /** Extra request headers, if the endpoint needs them. */
   headers?: Record<string, string>
-  /** Maximum completion tokens per audit call. Defaults to 2048. */
+  /** Maximum completion tokens per audit call. Defaults to 2048; set to 0 to omit the limit. */
   maxTokens?: number
   /**
    * Explicitly enable or disable provider-side thinking mode (`thinking: { type }`).
-   * Defaults to disabled automatically for DeepSeek endpoints/models, and omitted
-   * for other providers unless configured.
+   * Defaults to disabled automatically for DeepSeek official endpoints
+   * (`*.deepseek.com`), and omitted for other endpoints unless configured.
    */
   thinking?: boolean
   /** Optional OpenAI-compatible `reasoning_effort` value (e.g. `"low"` or `"none"`). */
