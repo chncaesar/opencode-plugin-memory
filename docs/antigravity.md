@@ -11,7 +11,7 @@ Antigravity integration is **read-only**. Antigravity can see active memory titl
 
 ## Set up Antigravity (one-time)
 
-1. Install the package globally so `opencode-memory-hook` and `opencode-memory-mcp` are on your `PATH`:
+1. Install the package globally so the setup command is available in your terminal:
 
 ```bash
 npm install -g @chncaesar/opencode-plugin-memory@latest
