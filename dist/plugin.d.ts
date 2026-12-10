@@ -1,5 +1,6 @@
 import type { Plugin, PluginOptions } from "@opencode-ai/plugin";
 import { type AuditProvider, type PluginConfig, type Scope } from "./types.js";
+import { type Logger } from "./logging.js";
 import { type ModelCall } from "./audit.js";
 /**
  * Parse and validate plugin options from opencode.json.
@@ -9,11 +10,6 @@ import { type ModelCall } from "./audit.js";
  *   "plugins": [{ "package": "@chncaesar/opencode-plugin-memory", "options": { "maxSummaryChars": 10000 } }]
  */
 export declare function resolveConfig(options?: PluginOptions): PluginConfig;
-/**
- * Validate the `auditProvider` option. A provider that is present but incomplete
- * yields an error rather than being dropped: silently falling back to the host's
- * credential would look like the option worked.
- */
 export declare function parseAuditProvider(raw: unknown): {
     provider?: AuditProvider;
     error?: string;
@@ -27,7 +23,7 @@ export declare function parseAuditProvider(raw: unknown): {
  * is serialized here: the global and project audits queue their model requests
  * instead of colliding with the single-flight guard (see serializeModelCall).
  */
-export declare function resolveAuditCall(config: PluginConfig, hostCall: ModelCall): ModelCall;
+export declare function resolveAuditCall(config: PluginConfig, hostCall: ModelCall, logger?: Logger): ModelCall;
 /**
  * Tell the model when staged proposals have no pull request yet. The background
  * audit stages retire proposals while no model is in the loop, so without this

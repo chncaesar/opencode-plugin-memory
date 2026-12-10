@@ -5,7 +5,7 @@ import { listStagedProposals } from "./storage.js";
 import { availableStores, resolveStores, withStoreAccess } from "./stores.js";
 import { createLogger } from "./logging.js";
 import { hasLegacyMemorySource, migrateProjectMemory } from "./migrate.js";
-import { auditWarning, AuditBusyError, createAuditScheduler, createHttpModelCall, createSdkModelCall, serializeModelCall, } from "./audit.js";
+import { auditWarning, AuditBusyError, createAuditScheduler, createHttpModelCall, createSdkModelCall, formatAuditUsage, serializeModelCall, } from "./audit.js";
 import { registerAuditAgent } from "./auditAgent.js";
 import { publishWarning } from "./publishState.js";
 import { tool } from "@opencode-ai/plugin/tool";
@@ -64,6 +64,7 @@ export function resolveConfig(options) {
  * yields an error rather than being dropped: silently falling back to the host's
  * credential would look like the option worked.
  */
+const REASONING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high"]);
 export function parseAuditProvider(raw) {
     if (raw === undefined || raw === null)
         return {};
@@ -86,6 +87,15 @@ export function parseAuditProvider(raw) {
         if (entries.length > 0)
             provider.headers = Object.fromEntries(entries);
     }
+    if (typeof o["maxTokens"] === "number" && Number.isFinite(o["maxTokens"]) && o["maxTokens"] > 0) {
+        provider.maxTokens = Math.floor(o["maxTokens"]);
+    }
+    if (typeof o["thinking"] === "boolean") {
+        provider.thinking = o["thinking"];
+    }
+    if (typeof o["reasoningEffort"] === "string" && REASONING_EFFORTS.has(o["reasoningEffort"])) {
+        provider.reasoningEffort = o["reasoningEffort"];
+    }
     return { provider };
 }
 /**
@@ -97,9 +107,15 @@ export function parseAuditProvider(raw) {
  * is serialized here: the global and project audits queue their model requests
  * instead of colliding with the single-flight guard (see serializeModelCall).
  */
-export function resolveAuditCall(config, hostCall) {
+export function resolveAuditCall(config, hostCall, logger) {
     const call = config.auditProvider
-        ? createHttpModelCall(config.auditProvider)
+        ? createHttpModelCall(config.auditProvider, undefined, {
+            ...(logger
+                ? {
+                    onUsage: (usage) => logger.info("audit-usage", formatAuditUsage(usage)),
+                }
+                : {}),
+        })
         : config.auditProviderError
             ? async () => {
                 throw new Error(`audit: ${config.auditProviderError}`);
@@ -108,10 +124,31 @@ export function resolveAuditCall(config, hostCall) {
     return serializeModelCall(call);
 }
 /**
+ * Lease wait cap for per-turn system-prompt injection. A slow background
+ * refresh must not stall the user's message for the full 10s tool lease.
+ */
+const PROMPT_LOCK_WAIT_MS = 200;
+/** In-flight background refreshes keyed by directory, preventing pile-ups across rapid turns. */
+const backgroundRefreshes = new Set();
+/**
+ * Trigger a throttled remote refresh in the background without delaying the
+ * current turn. Best effort: failures are swallowed and retried on a later turn.
+ */
+function triggerBackgroundRefresh(directory, config) {
+    if (backgroundRefreshes.has(directory))
+        return;
+    backgroundRefreshes.add(directory);
+    void resolveStores(directory, config, { crossProcessThrottle: true })
+        .catch(() => undefined)
+        .finally(() => {
+        backgroundRefreshes.delete(directory);
+    });
+}
+/**
  * Build the block injected into every system prompt: the index derived from
  * `memory/active/` (titles and ids only, never full bodies) plus the writing
- * policy. Nothing is written to disk: running OpenCode in a directory must not
- * create or modify a `memory/` folder there.
+ * policy. Reads local stores immediately without blocking on remote Git
+ * fetches, and triggers a throttled background refresh for subsequent turns.
  *
  * This runs inside the system-prompt hook, so it must never throw: an unreadable
  * memory store is a diagnostic, not a reason to break a normal conversation. A
@@ -120,7 +157,7 @@ export function resolveAuditCall(config, hostCall) {
  */
 async function injectMemoryBlock(directory, config, logger) {
     try {
-        const stores = await resolveStores(directory, config);
+        const stores = await resolveStores(directory, config, { localOnly: true });
         // Managed Git stores never auto-import a legacy MEMORY.md (it would become
         // false active truth); tell the model it was seen and left untouched.
         const legacyDeferred = stores.projectManaged && !stores.projectProblem
@@ -129,21 +166,20 @@ async function injectMemoryBlock(directory, config, logger) {
         const block = await loadPromptBlock(stores, config.maxSummaryChars, config.globalIndexShare, async (problems) => {
             for (const problem of problems)
                 await logger.error("index", `${problem.code} ${problem.file}`);
-        }, legacyDeferred ? { legacyImportDeferred: true } : {});
-        const notices = [block];
-        for (const store of availableStores(stores)) {
-            const warning = await auditWarning(store.root, config).catch(() => null);
-            if (warning)
-                notices.push(warning);
-            // A publish failure is reported once in the tool's own result; without
-            // this the model would forget it while the proposals stay staged.
-            const publishFailed = await publishWarning(store.root).catch(() => null);
-            if (publishFailed)
-                notices.push(publishFailed);
-            const pending = await pendingPublishNotice(store.root, store.scope).catch(() => null);
-            if (pending)
-                notices.push(pending);
-        }
+        }, {
+            ...(legacyDeferred ? { legacyImportDeferred: true } : {}),
+            lockWaitMs: PROMPT_LOCK_WAIT_MS,
+        });
+        const storeNoticeGroups = await Promise.all(availableStores(stores).map(async (store) => {
+            const [warning, publishFailed, pending] = await Promise.all([
+                auditWarning(store.root, config).catch(() => null),
+                publishWarning(store.root).catch(() => null),
+                pendingPublishNotice(store.root, store.scope).catch(() => null),
+            ]);
+            return [warning, publishFailed, pending].filter((n) => n !== null);
+        }));
+        triggerBackgroundRefresh(directory, config);
+        const notices = [block, ...storeNoticeGroups.flat()];
         return notices.join("\n\n");
     }
     catch (err) {
@@ -222,7 +258,7 @@ export const server = async (input, options) => {
     // One scheduler per store root, created lazily: a global store cloned after
     // the session started is picked up without a restart. The audit itself reads
     // only its own store, so the two never see each other's context.
-    const sdkCall = resolveAuditCall(config, createSdkModelCall(input.client, directory, auditSessions));
+    const sdkCall = resolveAuditCall(config, createSdkModelCall(input.client, directory, auditSessions), logger);
     const schedulers = new Map();
     const schedulerFor = (store) => {
         let scheduler = schedulers.get(store.root);
@@ -356,7 +392,7 @@ export async function setup(ctx) {
     }
     // Read ctx.experimental lazily: a host without it must not stop the plugin from loading.
     const hostCall = createV2ModelCall((input, opts) => ctx.experimental.generate.text(input, opts), auditModel);
-    const call = resolveAuditCall(config, hostCall);
+    const call = resolveAuditCall(config, hostCall, logger);
     // One scheduler per store root, created lazily so a global store cloned later
     // is audited without a restart.
     const auditSessions = new Set();

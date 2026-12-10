@@ -63,12 +63,6 @@ export const MEMORY_POLICY_EXAMPLES = [
         decision: "save",
         guidance: "call memory_propose when the user rejects an approach and states a project rule, even without the word 'remember'. Tag with [workflow, ops].",
     },
-    {
-        signal: "llm-discovery",
-        cue: "I noticed that Metabase MBQL drill-through always exposes all underlying table columns. Hidden (visibility_type='hidden') does not suppress them; 'details-only' does.",
-        decision: "save",
-        guidance: "the 'if a future session wouldn't know this and would waste time' test passes — call memory_propose with tags [metabase, architecture].",
-    },
     // ── LLM-driven: design lesson behind a bug fix ───────────────────────────
     {
         signal: "llm-discovery",
@@ -127,8 +121,8 @@ const EXAMPLE_LINES = MEMORY_POLICY_EXAMPLES.map((example) => {
     return `- ${speaker}: "${example.cue}" -> ${verdict}: ${example.guidance}.`;
 });
 /**
- * The complete policy injected on every request and repeated in the
- * memory_propose tool description.
+ * The complete policy injected once in the system prompt (never repeated in
+ * tool descriptions, so the model does not pay for it twice per request).
  *
  * The model is PR-gated: it only ever PROPOSES memories by writing a local
  * file. A bot opens a PR and a human merges it; only merged (active) memories

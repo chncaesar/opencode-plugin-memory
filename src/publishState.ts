@@ -151,9 +151,7 @@ export async function publishWarning(directory: string): Promise<string | null> 
   const state = await readPublishState(directory)
   if (state.lastOutcome !== "failed") return null
   return [
-    "[memory plugin warning] The last memory publish FAILED" +
-      (state.lastOutcomeAt ? ` (${state.lastOutcomeAt})` : "") +
-      `: ${state.lastError ?? "(no message)"}`,
+    `[memory plugin warning] The last memory publish FAILED: ${state.lastError ?? "(no message)"}`,
     "That run did not open a pull request for every proposal (some may already have been opened).",
     "Explain this to the user once, in plain words, then retry memory_publish after the cause is fixed.",
   ].join("\n")

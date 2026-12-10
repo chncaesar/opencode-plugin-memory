@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "fs/promises";
 import os from "os";
 import path from "path";
-import { activeHash, buildAuditPrompt, auditFailureHint, auditWarning, AuditBusyError, chatCompletionsUrl, createAuditScheduler, createHttpModelCall, describeAuditStatus, looksLikeContextOverflow, looksLikeCredentialProblem, parseAuditResponse, relationToReason, orderBySimilarity, resolveSecretValue, runAudit, serializeModelCall, splitIntoBatches, } from "./audit.js";
+import { activeHash, buildAuditPrompt, auditFailureHint, auditWarning, AuditBusyError, chatCompletionsUrl, createAuditScheduler, createHttpModelCall, DEFAULT_AUDIT_MAX_TOKENS, describeAuditStatus, formatAuditUsage, looksLikeContextOverflow, looksLikeCredentialProblem, parseAuditResponse, relationToReason, orderBySimilarity, resolveSecretValue, runAudit, serializeModelCall, splitIntoBatches, } from "./audit.js";
 import { activeDir, listStagedProposals, writeMemoryFile } from "./storage.js";
 import { DEFAULT_CONFIG } from "./types.js";
 const quietLogger = { async info() { }, async error() { } };
@@ -611,9 +611,31 @@ describe("auditWarning (system prompt)", () => {
             assert.match(w ?? "", /FAILED/);
             assert.match(w ?? "", /auditBatchChars/);
             assert.match(w ?? "", /Tell the user/);
+            assert.ok(!(w ?? "").includes(NOW.toISOString()), "system prompt warning must omit volatile timestamp");
             // cleared by the next success
             await runAudit({ directory: dir, config: cfg(), logger: quietLogger, call: findingReply([]), now: () => later(5) });
             assert.equal(await auditWarning(dir, cfg()), null);
+        });
+    });
+    it("backs off exponentially on repeated failures and resets after a success", async () => {
+        await withDir(async (dir) => {
+            await seed(dir, mem("mem-aaaa0001", "A"), mem("mem-bbbb0002", "B"));
+            const fail = async () => {
+                throw new Error("provider down");
+            };
+            const config = cfg({ auditIntervalMinutes: 1 });
+            // 1st failure at t=0 (next retry allowed after 1 min)
+            assert.equal(await runAudit({ directory: dir, config, logger: quietLogger, call: fail, now: () => NOW }), "failed");
+            // 2nd failure at t=1 (consecutiveFailures=2, next retry allowed after 2 min)
+            assert.equal(await runAudit({ directory: dir, config, logger: quietLogger, call: fail, now: () => later(1) }), "failed");
+            // t=2 is only 1 min later (< 2 min backoff) -> skipped
+            assert.equal(await runAudit({ directory: dir, config, logger: quietLogger, call: fail, now: () => later(2) }), "skipped-interval");
+            // t=3 is 2 min later -> runs and fails (consecutiveFailures=3, next retry after 4 min)
+            assert.equal(await runAudit({ directory: dir, config, logger: quietLogger, call: fail, now: () => later(3) }), "failed");
+            // t=6 is 3 min later (< 4 min backoff) -> skipped
+            assert.equal(await runAudit({ directory: dir, config, logger: quietLogger, call: fail, now: () => later(6) }), "skipped-interval");
+            // t=7 is 4 min later -> succeeds and resets backoff
+            assert.equal(await runAudit({ directory: dir, config, logger: quietLogger, call: findingReply([]), now: () => later(7) }), "done");
         });
     });
 });
@@ -644,9 +666,44 @@ describe("direct provider call (auditProvider)", () => {
             const body = JSON.parse(String(stub.calls[0].init.body));
             assert.equal(body.model, "deepseek-flash");
             assert.equal(body.stream, false);
+            assert.equal(body.max_tokens, DEFAULT_AUDIT_MAX_TOKENS);
+            assert.deepEqual(body.thinking, { type: "disabled" });
             assert.deepEqual(body.messages.map((m) => m.role), ["system", "user"]);
             assert.equal(body.messages[0].content, "audit instructions");
             assert.equal(body.messages[1].content, "memory entries");
+        }
+        finally {
+            stub.restore();
+        }
+    });
+    it("supports custom maxTokens, explicit thinking/reasoningEffort, omits thinking on non-DeepSeek by default, and reports usage", async () => {
+        const usages = [];
+        const stub = stubFetch(async () => new Response(JSON.stringify({
+            choices: [{ message: { content: '{"findings":[]}' } }],
+            usage: {
+                prompt_tokens: 1000,
+                completion_tokens: 80,
+                prompt_tokens_details: { cached_tokens: 750 },
+            },
+        }), { status: 200 }));
+        try {
+            const openaiCall = createHttpModelCall({
+                baseUrl: "https://api.openai.com/v1",
+                apiKey: "sk-test",
+                model: "gpt-4o-mini",
+                maxTokens: 1024,
+                reasoningEffort: "low",
+            }, undefined, { onUsage: (u) => void usages.push(u) });
+            await openaiCall("s", "u");
+            const body = JSON.parse(String(stub.calls[0].init.body));
+            assert.equal(body.max_tokens, 1024);
+            assert.equal(body.thinking, undefined);
+            assert.equal(body.reasoning_effort, "low");
+            assert.equal(usages.length, 1);
+            assert.equal(usages[0].promptTokens, 1000);
+            assert.equal(usages[0].completionTokens, 80);
+            assert.equal(usages[0].cachedTokens, 750);
+            assert.match(formatAuditUsage(usages[0]), /in=1000 \(cached=750, 75%\), out=80/);
         }
         finally {
             stub.restore();

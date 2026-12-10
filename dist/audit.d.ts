@@ -181,6 +181,16 @@ export declare function chatCompletionsUrl(baseUrl: string): string;
  * error may echo the whole value.
  */
 export declare function redactSecrets(text: string, secrets: Array<string | undefined>): string;
+/** Default output cap for direct audit completions (JSON findings list). */
+export declare const DEFAULT_AUDIT_MAX_TOKENS = 2048;
+export type AuditUsage = {
+    durationMs: number;
+    promptTokens?: number;
+    completionTokens?: number;
+    cachedTokens?: number;
+};
+/** Format token usage, cache hit rate, and latency into one concise log line. */
+export declare function formatAuditUsage(usage: AuditUsage): string;
 /**
  * Build a ModelCall that talks to an OpenAI-compatible provider directly, using
  * the plugin's own credential. Same timeout and single-flight guard as the
@@ -190,7 +200,9 @@ export declare function redactSecrets(text: string, secrets: Array<string | unde
  * Every error path is redacted: the resolved key (and any custom header value)
  * never reaches an error message, the audit log, or the audit state file.
  */
-export declare function createHttpModelCall(provider: AuditProvider, timeoutMs?: number): ModelCall;
+export declare function createHttpModelCall(provider: AuditProvider, timeoutMs?: number, opts?: {
+    onUsage?: (usage: AuditUsage) => void | Promise<void>;
+}): ModelCall;
 export type AuditScheduler = {
     /** Call when any session goes idle. Fire-and-forget; safe to call often. */
     onSessionIdle(sessionID: string): void;

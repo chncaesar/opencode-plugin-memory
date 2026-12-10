@@ -1,5 +1,4 @@
 import { tool } from "@opencode-ai/plugin/tool";
-import { MEMORY_WRITE_POLICY } from "./prompt.js";
 import { generateMemoryId, listActiveMemories, listRetiredMemories, listStagedProposals, memoryAge, resolveAuthor, writeProposal, StoreWriteError, } from "./storage.js";
 import { detectSecrets } from "./secret.js";
 import { processStagingOnce } from "./bot.js";
@@ -109,9 +108,9 @@ function scopeLabel(scope) {
 }
 const PROPOSE_DESCRIPTION = `Propose durable knowledge for review. A proposal is a suggestion only: it becomes an active memory only after a human reviews and merges a pull request.
 
-Store: use the \`scope\` argument. global (default) is injected in every repository; project is shared only with whoever has this repository. Most knowledge is global.
+Follow the memory-writing policy in the system prompt (when to save vs skip, one rule per entry, title covers full content, no query-derivable state or already-encoded rules, generalize bug lessons).
 
-${MEMORY_WRITE_POLICY}
+Store: use the \`scope\` argument. global (default) is injected in every repository; project is shared only with whoever has this repository. Most knowledge is global.
 
 Proposed memories are NOT yet active. Do not propose a duplicate — first check the index and, when unsure, use memory_read.
 
@@ -128,9 +127,7 @@ export function createMemoryTools(config, logger, resolve = (directory) => resol
     const memory_propose = tool({
         description: PROPOSE_DESCRIPTION,
         args: {
-            title: z.string().max(120).describe("Short one-line title shown in the index. Must fully represent the content: a future LLM reading only the title must be able to decide whether to load this entry. " +
-                "One entry = one distinct rule or fact. If the content covers multiple independent behaviors, split into separate entries with separate titles. " +
-                "Name the specific behavior, not just the domain. Bad: 'Metabase display rules'. Good: 'Metabase drill-through: use details-only to hide columns, not hidden'."),
+            title: z.string().max(120).describe("Short one-line title shown in the index. Must name the specific rule/fact and cover the full content (one distinct rule per entry)."),
             content: z
                 .string()
                 .describe("Full content to remember. Be specific — vague memories are not useful."),
@@ -442,47 +439,53 @@ Use this when the system prompt says memories need review, or when cleaning up m
                 if (stores.projectProblem) {
                     lines.push("## Project store", projectUnavailable(stores), "");
                 }
-                let totalActive = 0;
-                for (const store of availableStores(stores)) {
+                const storeReports = await Promise.all(availableStores(stores).map(async (store) => {
                     const label = store.scope === "global" ? "Global" : "Project";
-                    const active = await listActiveMemories(store.root);
-                    const staged = await listStagedProposals(store.root);
-                    const retired = include_retired ? await listRetiredMemories(store.root) : [];
-                    totalActive += active.length;
-                    lines.push(`## ${label} store`, "", `### Active memories (${active.length})`);
+                    const [active, staged, retired, auditLines, publishLines] = await Promise.all([
+                        listActiveMemories(store.root),
+                        listStagedProposals(store.root),
+                        include_retired ? listRetiredMemories(store.root) : Promise.resolve([]),
+                        describeAuditStatus(store.root, config),
+                        describePublishStatus(store.root),
+                    ]);
+                    const storeLines = [`## ${label} store`, "", `### Active memories (${active.length})`];
                     if (active.length === 0)
-                        lines.push("None.");
+                        storeLines.push("None.");
                     for (const m of active)
-                        lines.push(`- [${m.id}] ${m.title}`);
-                    lines.push("", `### Pending proposals — not yet merged (${staged.length})`);
+                        storeLines.push(`- [${m.id}] ${m.title}`);
+                    storeLines.push("", `### Pending proposals — not yet merged (${staged.length})`);
                     if (staged.length === 0)
-                        lines.push("None.");
+                        storeLines.push("None.");
                     for (const m of staged) {
                         const kind = m.intent === "retire" ? "retire" : "propose";
                         const note = m.intent === "retire" ? ` (retire, reason: ${m.retiredReason ?? "stale"})` : "";
-                        lines.push(`- [${m.id}] ${m.title} (${kind})${note}`);
+                        storeLines.push(`- [${m.id}] ${m.title} (${kind})${note}`);
                     }
                     const aging = active
                         .map((m) => ({ memory: m, age: memoryAge(m, now) }))
                         .filter((a) => !Number.isNaN(a.age) && a.age >= config.staleDays)
                         .sort((a, b) => b.age - a.age);
-                    lines.push("", `### Aging memories (not touched for ${config.staleDays}+ days)`);
+                    storeLines.push("", `### Aging memories (not touched for ${config.staleDays}+ days)`);
                     if (aging.length === 0)
-                        lines.push("None.");
+                        storeLines.push("None.");
                     for (const a of aging)
-                        lines.push(`- [${a.memory.id}] ${a.memory.title} (${a.age} days)`);
-                    lines.push("", "### Background audit");
-                    lines.push(...(await describeAuditStatus(store.root, config)));
-                    lines.push("", "### Publishing");
-                    lines.push(...(await describePublishStatus(store.root)));
+                        storeLines.push(`- [${a.memory.id}] ${a.memory.title} (${a.age} days)`);
+                    storeLines.push("", "### Background audit", ...auditLines);
+                    storeLines.push("", "### Publishing", ...publishLines);
                     if (include_retired) {
-                        lines.push("", `### Retired memories (${retired.length})`);
+                        storeLines.push("", `### Retired memories (${retired.length})`);
                         if (retired.length === 0)
-                            lines.push("None.");
+                            storeLines.push("None.");
                         for (const m of retired)
-                            lines.push(`- [${m.id}] ${m.title}${m.retiredReason ? ` (${m.retiredReason})` : ""}`);
+                            storeLines.push(`- [${m.id}] ${m.title}${m.retiredReason ? ` (${m.retiredReason})` : ""}`);
                     }
-                    lines.push("");
+                    storeLines.push("");
+                    return { activeCount: active.length, lines: storeLines };
+                }));
+                let totalActive = 0;
+                for (const report of storeReports) {
+                    totalActive += report.activeCount;
+                    lines.push(...report.lines);
                 }
                 if (totalActive > 0) {
                     lines.push("For aging memories: check whether they still hold. If yes, propose a refresh with memory_update; if not, memory_delete with a reason.");
@@ -511,30 +514,47 @@ Returns the opened PR URLs, grouped by store. Proposals whose push or PR step fa
                 let skipped = 0;
                 let failed = 0;
                 const prs = [];
-                for (const store of targets) {
+                const publishResults = await Promise.all(targets.map(async (store) => {
                     const label = store.scope === "global" ? "Global" : "Project";
                     try {
                         const lines = [];
                         const res = await processStagingOnce(store.root, { log: (l) => lines.push(l) });
                         const handled = res.promoted + res.recovered + res.skipped + res.failed;
                         if (res.busy) {
-                            sections.push(`${label} store: another bot run is in progress; nothing was processed.`);
-                            continue;
+                            return { section: `${label} store: another bot run is in progress; nothing was processed.`, promoted: 0, recovered: 0, skipped: 0, failed: 0, prs: [] };
                         }
-                        if (handled === 0)
-                            continue;
-                        promoted += res.promoted;
-                        recovered += res.recovered;
-                        skipped += res.skipped;
-                        failed += res.failed;
-                        prs.push(...res.prs);
+                        if (handled === 0) {
+                            return { section: null, promoted: 0, recovered: 0, skipped: 0, failed: 0, prs: [] };
+                        }
                         const summary = `${label} store: opened ${res.promoted}; recovered ${res.recovered} already-pushed; skipped ${res.skipped}; failed ${res.failed}.`;
-                        sections.push(lines.length > 0 ? `${summary}\n${lines.map((l) => `  ${l}`).join("\n")}` : summary);
+                        return {
+                            section: lines.length > 0 ? `${summary}\n${lines.map((l) => `  ${l}`).join("\n")}` : summary,
+                            promoted: res.promoted,
+                            recovered: res.recovered,
+                            skipped: res.skipped,
+                            failed: res.failed,
+                            prs: res.prs,
+                        };
                     }
                     catch (err) {
-                        failed += 1;
-                        sections.push(`${label} store: could not publish — ${err instanceof Error ? err.message : String(err)}`);
+                        return {
+                            section: `${label} store: could not publish — ${err instanceof Error ? err.message : String(err)}`,
+                            promoted: 0,
+                            recovered: 0,
+                            skipped: 0,
+                            failed: 1,
+                            prs: [],
+                        };
                     }
+                }));
+                for (const r of publishResults) {
+                    promoted += r.promoted;
+                    recovered += r.recovered;
+                    skipped += r.skipped;
+                    failed += r.failed;
+                    prs.push(...r.prs);
+                    if (r.section)
+                        sections.push(r.section);
                 }
                 // Project proposals cannot be published while its managed store is
                 // unavailable; say so instead of implying there were none.

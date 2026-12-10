@@ -27,8 +27,10 @@ export type PromptInput = {
  */
 export declare function buildIndexLines(memories: Memory[]): string[];
 /**
- * Build the block injected into every system prompt: the introduction, the
- * global index, the project index, and the writing policy.
+ * Build the block injected into every system prompt: the static introduction
+ * and writing policy first (so prompt caching keeps a stable prefix across
+ * turns and repositories), followed by the global index, the project index,
+ * and any dynamic notices.
  *
  * Budget: `maxChars` is shared. The project store keeps at least
  * `1 - share` of it reserved, so a large global store cannot push project
@@ -40,8 +42,9 @@ export declare function buildSystemPrompt(input: PromptInput, maxChars: number, 
 /**
  * Build the read-only memory block injected into Antigravity sessions at
  * `SessionStart`. Uses the exact same budget and project-share guarantees as
- * `buildSystemPrompt`, omits OpenCode write instructions, and includes the
- * active workspace path so `memory_read` calls can route project queries.
+ * `buildSystemPrompt`, omits OpenCode write instructions, and places the
+ * per-workspace `cwd` hint after the indexes so the static intro and global
+ * index remain a cache-stable prefix across repositories.
  */
 export declare function buildReadOnlySystemPrompt(input: PromptInput, maxChars: number, share: number, opts?: {
     workspacePath?: string;
@@ -63,6 +66,7 @@ export type IndexProblemReporter = (problems: StoreReadProblem[]) => void | Prom
  */
 export declare function loadPromptBlock(stores: StoreSet, maxChars: number, share: number, onProblems?: IndexProblemReporter, opts?: {
     legacyImportDeferred?: boolean;
+    lockWaitMs?: number;
 }): Promise<string>;
 /**
  * Default lease wait cap for latency-sensitive `SessionStart` reads.

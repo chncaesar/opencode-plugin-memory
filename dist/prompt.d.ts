@@ -31,8 +31,8 @@ export type MemoryPolicyExample = {
  */
 export declare const MEMORY_POLICY_EXAMPLES: readonly MemoryPolicyExample[];
 /**
- * The complete policy injected on every request and repeated in the
- * memory_propose tool description.
+ * The complete policy injected once in the system prompt (never repeated in
+ * tool descriptions, so the model does not pay for it twice per request).
  *
  * The model is PR-gated: it only ever PROPOSES memories by writing a local
  * file. A bot opens a PR and a human merges it; only merged (active) memories
