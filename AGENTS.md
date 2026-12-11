@@ -116,9 +116,9 @@ It is idempotent by recovery, not by skipping: a branch already on the remote me
 The `experimental.chat.system.transform` (V1) / `context` (V2) hook runs before every request. It builds one index per available store and injects:
 
 - an introduction naming both stores and the default ("global unless this repository is what makes it true");
+- the complete writing policy (see `prompt.ts`), including the store-choice rule, granularity/title-coherence rules and few-shot examples — placed before the indexes so the static prefix stays prompt-cacheable;
 - the global index, then the project index — one `[mem-XXXX] Title` line per active memory (titles and IDs only, never bodies) — sharing `maxSummaryChars`, with the project section's `1 - globalIndexShare` reserved and per-section truncation notices;
-- a one-line, path-free notice when the global store is unusable (the path appears only in tool output);
-- the complete writing policy (see `prompt.ts`), including the store-choice rule, granularity/title-coherence rules and few-shot examples.
+- a one-line, path-free notice when a store is unusable (concrete paths appear only in tool output), followed by any dynamic notices at the end.
 
 Full bodies load only on demand via `memory_read`. Nothing is written: the index is recomputed every time, so it always matches merged truth.
 
@@ -202,6 +202,16 @@ const x = { ...m, tags: undefined }     // ❌
 ### No concurrent write protection
 
 File writes are not locked. This is acceptable for typical single-user usage; the review gate (PR) is the concurrency control. Do not add locking without tests.
+
+## AI & Prompt Performance Guidelines
+
+When adding or modifying prompts, tool descriptions, or LLM calls in this repo, follow this checklist (ordered by impact):
+
+- **Don't make the user wait**: never block a conversation turn on remote Git fetches or heavy background work — read local state immediately under a short lease cap and refresh asynchronously. Run independent store operations (global + project) in parallel.
+- **Keep prompt prefixes cache-stable**: prompt caching matches an exact prefix from byte 0. Always order blocks from most static to most volatile: fixed intro & policy → global index → project index → per-workspace hints & dynamic notices/warnings. Never put volatile timestamps in system-prompt warnings (keep timestamps in on-demand tool output like `memory_review`), and batch prompt text edits rather than churning them repeatedly.
+- **No duplicate context; load large text on demand**: never repeat the same policy or reference text in both the system prompt and tool descriptions. Keep large bodies out of every-turn prompts (inject titles/IDs only; load bodies via `memory_read`).
+- **Bound output, right-size models, and control thinking**: for structured/classification tasks (e.g. background audit), prefer a smaller/faster model, return only required fields, always set a `max_tokens` cap, and disable thinking/reasoning by default (DeepSeek thinking models can return empty `content` otherwise, and ignore temperature while thinking is on). Use low reasoning effort by default when thinking is needed; justify high effort explicitly.
+- **Skip unnecessary calls & measure**: short-circuit unchanged or trivial inputs in code (content hash, minimum count), exponentially back off repeated background failures, and log latency, input/output token counts, and prompt cache hit rate for direct model calls.
 
 ## Development
 

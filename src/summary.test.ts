@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import fs from "fs/promises"
 import os from "os"
 import path from "path"
-import { buildIndexLines, buildSystemPrompt, loadPromptBlock } from "./summary.js"
+import { buildIndexLines, buildReadOnlySystemPrompt, buildSystemPrompt, loadPromptBlock } from "./summary.js"
 import { MEMORY_POLICY_EXAMPLES, MEMORY_WRITE_POLICY } from "./prompt.js"
 import { activeDir, writeMemoryFile } from "./storage.js"
 import type { StoreSet } from "./stores.js"
@@ -145,8 +145,8 @@ describe("loadPromptBlock", () => {
       assert.ok(block.includes(MEMORY_WRITE_POLICY))
       assert.ok(!block.includes("no active memories"))
       assert.deepEqual(reported, [["ENOTDIR"]])
-      // No filesystem text or path leaks into the prompt.
-      assert.ok(!/ENOTDIR|EACCES|no such file|\.memory/i.test(block.split("## When to propose")[0]!))
+      // No filesystem text or path leaks into the prompt index.
+      assert.ok(!/ENOTDIR|EACCES|no such file|\.memory/i.test(block.slice(block.indexOf(GLOBAL_HEADING))))
     })
   })
 
@@ -261,6 +261,41 @@ describe("buildSystemPrompt", () => {
     )
     for (const m of memories) assert.ok(out.includes(`[${m.id}] ${m.title}`))
     assert.ok(!out.includes("showing"))
+  })
+
+  it("places static policy before dynamic indexes and legacy notice for prompt cache stability", () => {
+    const out = buildSystemPrompt(
+      {
+        global: { scope: "global", memories: [mem("mem-gggggggg", "Global rule")], omitted: 0, unavailable: false },
+        project: { scope: "project", memories: [mem("mem-pppppppp", "Project rule")], omitted: 0, unavailable: false },
+        legacyNotice: "Legacy memory file detected.",
+      },
+      4000,
+      0.7,
+    )
+    const policyPos = out.indexOf(MEMORY_WRITE_POLICY)
+    const globalPos = out.indexOf(GLOBAL_HEADING)
+    const projectPos = out.indexOf(PROJECT_HEADING)
+    const legacyPos = out.indexOf("Legacy memory file detected.")
+    assert.ok(policyPos >= 0 && globalPos > policyPos, "static policy must precede global index")
+    assert.ok(projectPos > globalPos, "global index must precede project index")
+    assert.ok(legacyPos > projectPos, "dynamic legacy notice must trail project index")
+  })
+
+  it("places workspace cwd hint after indexes in buildReadOnlySystemPrompt for cross-project cache hits", () => {
+    const out = buildReadOnlySystemPrompt(
+      {
+        global: { scope: "global", memories: [mem("mem-gggggggg", "Global rule")], omitted: 0, unavailable: false },
+        project: { scope: "project", memories: [mem("mem-pppppppp", "Project rule")], omitted: 0, unavailable: false },
+      },
+      4000,
+      0.7,
+      { workspacePath: "/repos/example" },
+    )
+    const globalPos = out.indexOf(GLOBAL_HEADING)
+    const projectPos = out.indexOf(PROJECT_HEADING)
+    const cwdPos = out.indexOf('cwd: "/repos/example"')
+    assert.ok(globalPos > 0 && projectPos > globalPos && cwdPos > projectPos)
   })
 })
 

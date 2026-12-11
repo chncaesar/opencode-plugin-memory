@@ -70,31 +70,34 @@ export async function readMemories(stores, opts = {}) {
     let totalActive = 0;
     let totalStaged = 0;
     let readableStores = 0;
-    for (const store of targets) {
+    const perStore = await Promise.all(targets.map(async (store) => {
         const label = store.scope === "global" ? "Global" : "Project";
-        let active;
-        let staged;
-        let retired;
         try {
             const read = await withStoreAccess(store, async () => {
-                const a = (await listActiveMemories(store.root)).filter(matches);
-                const s = includeStaged ? (await listStagedProposals(store.root)).filter(matches) : [];
-                const r = includeRetired ? (await listRetiredMemories(store.root)).filter(matches) : [];
-                return { active: a, staged: s, retired: r };
+                const [a, s, r] = await Promise.all([
+                    listActiveMemories(store.root),
+                    includeStaged ? listStagedProposals(store.root) : Promise.resolve([]),
+                    includeRetired ? listRetiredMemories(store.root) : Promise.resolve([]),
+                ]);
+                return { active: a.filter(matches), staged: s.filter(matches), retired: r.filter(matches) };
             }, accessOpts);
-            active = read.active;
-            staged = read.staged;
-            retired = read.retired;
-            readableStores++;
+            return { ok: true, label, scope: store.scope, ...read };
         }
         catch (err) {
             if (err instanceof StoreAccessError) {
-                busyScopes.push(store.scope);
-                availabilityNotes.push(`${label} store: busy. ${err.message}`);
-                continue;
+                return { ok: false, label, scope: store.scope, errorMessage: err.message };
             }
             throw err;
         }
+    }));
+    for (const res of perStore) {
+        if (!res.ok) {
+            busyScopes.push(res.scope);
+            availabilityNotes.push(`${res.label} store: busy. ${res.errorMessage}`);
+            continue;
+        }
+        const { label, active, staged, retired } = res;
+        readableStores++;
         for (const m of active)
             foundIds.add(m.id);
         for (const m of staged)

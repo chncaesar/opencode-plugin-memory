@@ -100,8 +100,10 @@ function renderStoreSections(input, maxChars, share) {
     return { globalText: globalPart.text, projectText: projectPart.text };
 }
 /**
- * Build the block injected into every system prompt: the introduction, the
- * global index, the project index, and the writing policy.
+ * Build the block injected into every system prompt: the static introduction
+ * and writing policy first (so prompt caching keeps a stable prefix across
+ * turns and repositories), followed by the global index, the project index,
+ * and any dynamic notices.
  *
  * Budget: `maxChars` is shared. The project store keeps at least
  * `1 - share` of it reserved, so a large global store cannot push project
@@ -113,22 +115,21 @@ export function buildSystemPrompt(input, maxChars, share) {
     const { globalText, projectText } = renderStoreSections(input, maxChars, share);
     return [
         MEMORY_SYSTEM_INTRO,
-        "",
+        MEMORY_WRITE_POLICY,
         "Global memory index:",
         globalText,
-        "",
         "Project memory index (this repository):",
         projectText,
         ...(input.legacyNotice ? [input.legacyNotice] : []),
-        MEMORY_WRITE_POLICY,
         "",
     ].join("\n\n");
 }
 /**
  * Build the read-only memory block injected into Antigravity sessions at
  * `SessionStart`. Uses the exact same budget and project-share guarantees as
- * `buildSystemPrompt`, omits OpenCode write instructions, and includes the
- * active workspace path so `memory_read` calls can route project queries.
+ * `buildSystemPrompt`, omits OpenCode write instructions, and places the
+ * per-workspace `cwd` hint after the indexes so the static intro and global
+ * index remain a cache-stable prefix across repositories.
  */
 export function buildReadOnlySystemPrompt(input, maxChars, share, opts = {}) {
     const { globalText, projectText } = renderStoreSections(input, maxChars, share);
@@ -137,11 +138,11 @@ export function buildReadOnlySystemPrompt(input, maxChars, share, opts = {}) {
         : undefined;
     return [
         READ_ONLY_MEMORY_INTRO,
-        ...(workspaceHint ? [workspaceHint] : []),
         "Global memory index:",
         globalText,
         "Project memory index (this repository):",
         projectText,
+        ...(workspaceHint ? [workspaceHint] : []),
     ].join("\n\n");
 }
 async function reportProblems(reporter, problems) {
@@ -187,37 +188,48 @@ async function readListing(store, onProblems) {
  * errors never reach the prompt.
  */
 export async function loadPromptBlock(stores, maxChars, share, onProblems, opts = {}) {
+    const accessOpts = opts.lockWaitMs !== undefined ? { lockWaitMs: opts.lockWaitMs } : undefined;
     // An unavailable project store is shown as unavailable, never as an empty
     // store: "(no active memories)" would be a false claim of truth.
     const projectStore = usableProjectStore(stores);
-    let project = { scope: "project", memories: [], omitted: 0, unavailable: true };
-    let projectBusy = false;
-    if (projectStore) {
+    const readProject = async () => {
+        if (!projectStore) {
+            return { listing: { scope: "project", memories: [], omitted: 0, unavailable: true }, busy: false };
+        }
         try {
             // Prompt-index reads take the same lease as refresh and tools: a refresh
             // can never be observed halfway through.
-            project = await withStoreAccess(projectStore, () => readListing(projectStore, onProblems));
+            const listing = await withStoreAccess(projectStore, () => readListing(projectStore, onProblems), accessOpts);
+            return { listing, busy: false };
         }
         catch (err) {
             // A prompt must never fail because the managed store is busy or
             // recovering: degrade to "unavailable" (plus a notice when it is busy).
-            if (err instanceof StoreAccessError)
-                projectBusy = true;
+            return {
+                listing: { scope: "project", memories: [], omitted: 0, unavailable: true },
+                busy: err instanceof StoreAccessError,
+            };
         }
-    }
-    let global;
-    let globalBusy = false;
-    if (stores.global) {
+    };
+    const readGlobal = async () => {
+        if (!stores.global)
+            return { listing: undefined, busy: false };
         try {
-            global = await withStoreAccess(stores.global, () => readListing(stores.global, onProblems));
+            const listing = await withStoreAccess(stores.global, () => readListing(stores.global, onProblems), accessOpts);
+            return { listing, busy: false };
         }
         catch (err) {
             if (err instanceof StoreAccessError) {
-                globalBusy = true;
-                global = { scope: "global", memories: [], omitted: 0, unavailable: true };
+                return { listing: { scope: "global", memories: [], omitted: 0, unavailable: true }, busy: true };
             }
+            return { listing: undefined, busy: false };
         }
-    }
+    };
+    const [projectRes, globalRes] = await Promise.all([readProject(), readGlobal()]);
+    const project = projectRes.listing;
+    const projectBusy = projectRes.busy;
+    const global = globalRes.listing;
+    const globalBusy = globalRes.busy;
     const globalNotice = stores.globalProblem
         ? globalProblemPrompt(stores.globalProblem)
         : globalBusy
@@ -271,30 +283,40 @@ export const READ_ONLY_HOOK_LOCK_WAIT_MS = 100;
 export async function loadReadOnlyPromptBlock(stores, maxChars, share, opts = {}) {
     const lockWaitMs = opts.lockWaitMs ?? READ_ONLY_HOOK_LOCK_WAIT_MS;
     const projectStore = usableProjectStore(stores);
-    let project = { scope: "project", memories: [], omitted: 0, unavailable: true };
-    let projectBusy = false;
-    if (projectStore) {
+    const readProject = async () => {
+        if (!projectStore) {
+            return { listing: { scope: "project", memories: [], omitted: 0, unavailable: true }, busy: false };
+        }
         try {
-            project = await withStoreAccess(projectStore, () => readListing(projectStore, opts.onProblems), { lockWaitMs });
+            const listing = await withStoreAccess(projectStore, () => readListing(projectStore, opts.onProblems), { lockWaitMs });
+            return { listing, busy: false };
         }
         catch (err) {
-            if (err instanceof StoreAccessError)
-                projectBusy = true;
+            return {
+                listing: { scope: "project", memories: [], omitted: 0, unavailable: true },
+                busy: err instanceof StoreAccessError,
+            };
         }
-    }
-    let global;
-    let globalBusy = false;
-    if (stores.global) {
+    };
+    const readGlobal = async () => {
+        if (!stores.global)
+            return { listing: undefined, busy: false };
         try {
-            global = await withStoreAccess(stores.global, () => readListing(stores.global, opts.onProblems), { lockWaitMs });
+            const listing = await withStoreAccess(stores.global, () => readListing(stores.global, opts.onProblems), { lockWaitMs });
+            return { listing, busy: false };
         }
         catch (err) {
             if (err instanceof StoreAccessError) {
-                globalBusy = true;
-                global = { scope: "global", memories: [], omitted: 0, unavailable: true };
+                return { listing: { scope: "global", memories: [], omitted: 0, unavailable: true }, busy: true };
             }
+            return { listing: undefined, busy: false };
         }
-    }
+    };
+    const [projectRes, globalRes] = await Promise.all([readProject(), readGlobal()]);
+    const project = projectRes.listing;
+    const projectBusy = projectRes.busy;
+    const global = globalRes.listing;
+    const globalBusy = globalRes.busy;
     const hasGlobalMemories = global !== undefined && !global.unavailable && global.memories.length > 0;
     const hasProjectMemories = !project.unavailable && project.memories.length > 0;
     if (!hasGlobalMemories && !hasProjectMemories)

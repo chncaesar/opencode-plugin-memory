@@ -75,6 +75,7 @@ export type Scope = "global" | "project";
  * makes the plugin send the request directly (OpenAI-compatible
  * `/chat/completions`) with a key it reads itself.
  */
+export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high";
 export type AuditProvider = {
     /** Base URL, e.g. `https://api.deepseek.com` or `https://api.openai.com/v1`. */
     baseUrl: string;
@@ -84,6 +85,16 @@ export type AuditProvider = {
     model: string;
     /** Extra request headers, if the endpoint needs them. */
     headers?: Record<string, string>;
+    /** Maximum completion tokens per audit call. Defaults to 2048; set to 0 to omit the limit. */
+    maxTokens?: number;
+    /**
+     * Explicitly enable or disable provider-side thinking mode (`thinking: { type }`).
+     * Defaults to disabled automatically for DeepSeek official endpoints
+     * (`*.deepseek.com`), and omitted for other endpoints unless configured.
+     */
+    thinking?: boolean;
+    /** Optional OpenAI-compatible `reasoning_effort` value (e.g. `"low"` or `"none"`). */
+    reasoningEffort?: ReasoningEffort;
 };
 /**
  * Plugin configuration (user-provided via opencode.json plugin options).

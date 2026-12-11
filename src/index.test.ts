@@ -76,13 +76,16 @@ describe("resolveConfig", () => {
     assert.equal(resolveConfig({ globalIndexShare: 0.5 }).globalIndexShare, 0.5)
   })
 
-  it("parses an auditProvider and its optional headers", () => {
+  it("parses an auditProvider and its optional headers and tuning options", () => {
     const c = resolveConfig({
       auditProvider: {
         baseUrl: " https://api.deepseek.com ",
         apiKey: "{file:~/.secrets/opencode/deepseek-api-key}",
         model: "deepseek-flash",
         headers: { "x-extra": "1", junk: 2 },
+        maxTokens: 1500,
+        thinking: false,
+        reasoningEffort: "low",
       },
     })
     assert.deepEqual(c.auditProvider, {
@@ -90,9 +93,22 @@ describe("resolveConfig", () => {
       apiKey: "{file:~/.secrets/opencode/deepseek-api-key}",
       model: "deepseek-flash",
       headers: { "x-extra": "1" },
+      maxTokens: 1500,
+      thinking: false,
+      reasoningEffort: "low",
     })
     assert.equal(c.auditProviderError, undefined)
     assert.equal(resolveConfig().auditProvider, undefined)
+
+    const uncapped = resolveConfig({
+      auditProvider: { baseUrl: "https://api.openai.com/v1", apiKey: "sk-test", model: "gpt-4o-mini", maxTokens: 0 },
+    })
+    assert.equal(uncapped.auditProvider?.maxTokens, 0)
+
+    const fractional = resolveConfig({
+      auditProvider: { baseUrl: "https://api.openai.com/v1", apiKey: "sk-test", model: "gpt-4o-mini", maxTokens: 0.5 },
+    })
+    assert.equal(fractional.auditProvider?.maxTokens, undefined)
   })
 
   it("records an unusable auditProvider instead of silently using the host credential", () => {

@@ -4,6 +4,7 @@ import fs from "fs/promises";
 import os from "os";
 import path from "path";
 import { createMemoryTools, mapRetireReason } from "./tools.js";
+import { MEMORY_WRITE_POLICY } from "./prompt.js";
 import { runAudit } from "./audit.js";
 import { recordPublishFailure } from "./publishState.js";
 import { activeDir, listActiveMemories, listStagedProposals, writeMemoryFile } from "./storage.js";
@@ -59,6 +60,11 @@ describe("mapRetireReason", () => {
     });
 });
 describe("memory_propose", () => {
+    it("keeps its tool description concise without duplicating the full system-prompt writing policy", () => {
+        assert.ok(!tools.memory_propose.description.includes(MEMORY_WRITE_POLICY));
+        assert.ok(tools.memory_propose.description.length < 1500, `description too long: ${tools.memory_propose.description.length}`);
+        assert.match(tools.memory_propose.description, /memory-writing policy in the system prompt/i);
+    });
     it("writes a staging proposal and does not touch active", async () => {
         await withDir(async (dir) => {
             const r = await run(tools.memory_propose, { title: "New rule", content: "Body text." }, dir);

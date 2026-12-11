@@ -41,39 +41,26 @@ const defaultProbe = async (root) => {
  * tests never touch the real stores.
  */
 export async function resolveStores(projectDir, config, opts = {}) {
-    const resolved = await resolveProjectStore(projectDir, {
+    const globalPath = globalStorePath(config, opts.home);
+    const resolveProject = () => resolveProjectStore(projectDir, {
         ...(opts.home ? { home: opts.home } : {}),
         ...(opts.localOnly !== undefined ? { localOnly: opts.localOnly } : {}),
         ...(opts.crossProcessThrottle !== undefined ? { crossProcessThrottle: opts.crossProcessThrottle } : {}),
         ...(opts.project ?? {}),
     });
-    const project = { scope: "project", root: resolved.root };
-    const globalPath = globalStorePath(config, opts.home);
-    const set = {
-        project,
-        projectInputRoot: resolved.repository ?? projectDir,
-        defaultScope: "project",
-        globalPath,
-    };
-    if (resolved.status === "managed" && resolved.managedRoot) {
-        set.projectManaged = true;
-        project.access = { base: path.dirname(resolved.managedRoot), name: path.basename(resolved.managedRoot) };
-    }
-    if (resolved.status === "unavailable" && resolved.problem)
-        set.projectProblem = resolved.problem;
-    if (!config.globalMemoryEnabled) {
-        set.globalProblem = "disabled";
-        return set;
-    }
-    let kind;
-    try {
-        kind = await (opts.probe ?? defaultProbe)(globalPath);
-    }
-    catch {
-        set.globalProblem = "unreadable";
-        return set;
-    }
-    if (kind === "dir") {
+    const resolveGlobal = async () => {
+        if (!config.globalMemoryEnabled)
+            return { globalProblem: "disabled" };
+        let kind;
+        try {
+            kind = await (opts.probe ?? defaultProbe)(globalPath);
+        }
+        catch {
+            return { globalProblem: "unreadable" };
+        }
+        if (kind !== "dir") {
+            return { globalProblem: kind === "missing" ? "missing" : "not-directory" };
+        }
         const globalResolved = await refreshGlobalStore(globalPath, {
             ...(opts.home ? { home: opts.home } : {}),
             ...(opts.localOnly !== undefined ? { localOnly: opts.localOnly } : {}),
@@ -84,15 +71,32 @@ export async function resolveStores(projectDir, config, opts = {}) {
             ...(opts.project?.git ? { git: opts.project.git } : {}),
             ...(opts.global ?? {}),
         });
-        set.global = {
-            scope: "global",
-            root: globalPath,
-            ...(globalResolved.access ? { access: globalResolved.access } : {}),
+        return {
+            global: {
+                scope: "global",
+                root: globalPath,
+                ...(globalResolved.access ? { access: globalResolved.access } : {}),
+            },
         };
-        set.defaultScope = config.defaultScope;
-        return set;
+    };
+    const [resolved, globalRes] = await Promise.all([resolveProject(), resolveGlobal()]);
+    const project = { scope: "project", root: resolved.root };
+    const set = {
+        project,
+        projectInputRoot: resolved.repository ?? projectDir,
+        defaultScope: globalRes.global ? config.defaultScope : "project",
+        globalPath,
+    };
+    if (resolved.status === "managed" && resolved.managedRoot) {
+        set.projectManaged = true;
+        project.access = { base: path.dirname(resolved.managedRoot), name: path.basename(resolved.managedRoot) };
     }
-    set.globalProblem = kind === "missing" ? "missing" : "not-directory";
+    if (resolved.status === "unavailable" && resolved.problem)
+        set.projectProblem = resolved.problem;
+    if (globalRes.global)
+        set.global = globalRes.global;
+    if (globalRes.globalProblem)
+        set.globalProblem = globalRes.globalProblem;
     return set;
 }
 /**

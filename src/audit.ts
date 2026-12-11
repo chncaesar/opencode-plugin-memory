@@ -234,6 +234,8 @@ type AuditState = {
   lastOutcomeAt?: string
   /** Clipped error text of the last failure. */
   lastError?: string
+  /** Count of consecutive failed runs, used for exponential retry backoff. */
+  consecutiveFailures?: number
 }
 
 function auditStatePath(projectDir: string): string {
@@ -251,6 +253,9 @@ async function readAuditState(projectDir: string): Promise<AuditState> {
     if (outcome === "done" || outcome === "failed" || outcome === "discarded-changed") state.lastOutcome = outcome
     if (typeof parsed["lastOutcomeAt"] === "string") state.lastOutcomeAt = parsed["lastOutcomeAt"]
     if (typeof parsed["lastError"] === "string") state.lastError = parsed["lastError"]
+    if (typeof parsed["consecutiveFailures"] === "number" && parsed["consecutiveFailures"] > 0) {
+      state.consecutiveFailures = Math.floor(parsed["consecutiveFailures"])
+    }
     return state
   } catch {
     return { lastHash: "", lastAuditAt: "" }
@@ -378,7 +383,12 @@ export async function runAudit(deps: AuditDeps): Promise<AuditOutcome> {
       }
       if (!deps.force) {
         const last = Date.parse(state.lastAuditAt)
-        if (!Number.isNaN(last) && now().getTime() - last < config.auditIntervalMinutes * 60_000) {
+        const backoffFactor =
+          state.lastOutcome === "failed"
+            ? Math.pow(2, Math.min(Math.max(0, (state.consecutiveFailures ?? 1) - 1), 6))
+            : 1
+        const requiredMs = config.auditIntervalMinutes * backoffFactor * 60_000
+        if (!Number.isNaN(last) && now().getTime() - last < requiredMs) {
           guarded = "skipped-interval"
         }
       }
@@ -387,6 +397,7 @@ export async function runAudit(deps: AuditDeps): Promise<AuditOutcome> {
 
     // One model call per batch. A failed or unparsable batch fails the whole run
     // before anything is written, so a retry never sees a half-applied audit.
+    const auditStartedMs = Date.now()
     const batches = splitIntoBatches(active, config.auditBatchChars)
     const merged = new Map<string, AuditFinding>()
     for (let i = 0; i < batches.length; i++) {
@@ -462,10 +473,11 @@ export async function runAudit(deps: AuditDeps): Promise<AuditOutcome> {
       }
 
       const doneAt = now().toISOString()
+      const durationMs = Math.max(0, Date.now() - auditStartedMs)
       await writeAuditState(directory, { lastHash: hash, lastAuditAt: doneAt, lastOutcome: "done", lastOutcomeAt: doneAt })
       await safeLogInfo(
         logger,
-        `${findings.length} finding(s) → ${emitted} proposal(s) over ${active.length} entries in ${batches.length} batch(es)`,
+        `${findings.length} finding(s) → ${emitted} proposal(s) over ${active.length} entries in ${batches.length} batch(es) (${durationMs}ms)`,
       )
     })
     if (discarded) return "discarded-changed"
@@ -570,12 +582,14 @@ async function recordFailure(deps: AuditDeps, message: string, at: Date): Promis
   try {
     const state = await readAuditState(deps.directory)
     isNew = state.lastOutcome !== "failed" || state.lastError !== error
+    const consecutiveFailures = (state.lastOutcome === "failed" ? (state.consecutiveFailures ?? 1) : 0) + 1
     await writeAuditState(deps.directory, {
       ...state,
       lastAuditAt: at.toISOString(),
       lastOutcome: "failed",
       lastOutcomeAt: at.toISOString(),
       lastError: error,
+      consecutiveFailures,
     })
   } catch {
     // Could not record it. Still notify below: the user needs to know the audit
@@ -601,7 +615,7 @@ export async function auditWarning(directory: string, config: PluginConfig): Pro
   if (state.lastOutcome !== "failed") return null
   const hint = auditFailureHint(state.lastError ?? "", config)
   return [
-    "[memory plugin warning] The last background memory audit FAILED" + (state.lastOutcomeAt ? ` (${state.lastOutcomeAt})` : "") + `: ${state.lastError ?? "(no message)"}`,
+    `[memory plugin warning] The last background memory audit FAILED: ${state.lastError ?? "(no message)"}`,
     hint ?? "Run memory_review for details.",
     "Tell the user about this once, in plain words, and suggest the fix.",
   ].join("\n")
@@ -764,6 +778,71 @@ export function redactSecrets(text: string, secrets: Array<string | undefined>):
   return out
 }
 
+/** Default output cap for direct audit completions (JSON findings list). */
+export const DEFAULT_AUDIT_MAX_TOKENS = 2048
+
+export type AuditUsage = {
+  durationMs: number
+  promptTokens?: number
+  completionTokens?: number
+  cachedTokens?: number
+}
+
+/** Format token usage, cache hit rate, and latency into one concise log line. */
+export function formatAuditUsage(usage: AuditUsage): string {
+  const parts: string[] = [`${usage.durationMs}ms`]
+  if (usage.promptTokens !== undefined) {
+    if (usage.cachedTokens !== undefined && usage.promptTokens > 0) {
+      const pct = Math.round((usage.cachedTokens / usage.promptTokens) * 100)
+      parts.push(`in=${usage.promptTokens} (cached=${usage.cachedTokens}, ${pct}%)`)
+    } else {
+      parts.push(`in=${usage.promptTokens}`)
+    }
+  }
+  if (usage.completionTokens !== undefined) {
+    parts.push(`out=${usage.completionTokens}`)
+  }
+  return parts.join(", ")
+}
+
+function isOfficialDeepSeekEndpoint(provider: AuditProvider): boolean {
+  try {
+    const host = new URL(provider.baseUrl.trim()).hostname.toLowerCase()
+    return host === "deepseek.com" || host.endsWith(".deepseek.com")
+  } catch {
+    return false
+  }
+}
+
+type TokenLimitField = "max_tokens" | "max_completion_tokens"
+
+const MAX_COMPLETION_TOKENS_MODEL_RE = /(?:^|\/)(?:o1|o3|o4|gpt-5)(?:[-.]|$)/i
+
+function usesMaxCompletionTokensByDefault(provider: AuditProvider): boolean {
+  if (provider.reasoningEffort !== undefined) return true
+  return MAX_COMPLETION_TOKENS_MODEL_RE.test(provider.model.trim())
+}
+
+function fallbackTokenLimitField(
+  status: number,
+  body: string,
+  attempted: TokenLimitField,
+): TokenLimitField | null {
+  if (status !== 400 && status !== 422) return null
+  const lower = body.toLowerCase()
+  const isParamRejection = /unsupported|not supported|unknown|unrecognized|extra_forbidden|invalid/.test(lower)
+  if (attempted === "max_tokens") {
+    if (lower.includes("max_tokens") && (lower.includes("max_completion_tokens") || isParamRejection)) {
+      return "max_completion_tokens"
+    }
+    return null
+  }
+  if (lower.includes("max_completion_tokens") && (lower.includes("max_tokens") || isParamRejection)) {
+    return "max_tokens"
+  }
+  return null
+}
+
 /**
  * Build a ModelCall that talks to an OpenAI-compatible provider directly, using
  * the plugin's own credential. Same timeout and single-flight guard as the
@@ -773,14 +852,22 @@ export function redactSecrets(text: string, secrets: Array<string | undefined>):
  * Every error path is redacted: the resolved key (and any custom header value)
  * never reaches an error message, the audit log, or the audit state file.
  */
-export function createHttpModelCall(provider: AuditProvider, timeoutMs: number = AUDIT_TIMEOUT_MS): ModelCall {
+export function createHttpModelCall(
+  provider: AuditProvider,
+  timeoutMs: number = AUDIT_TIMEOUT_MS,
+  opts: { onUsage?: (usage: AuditUsage) => void | Promise<void> } = {},
+): ModelCall {
   const url = chatCompletionsUrl(provider.baseUrl)
   let inFlight: Promise<void> | null = null
+  let tokenLimitField: TokenLimitField = usesMaxCompletionTokensByDefault(provider)
+    ? "max_completion_tokens"
+    : "max_tokens"
 
   return async (system, prompt) => {
     if (inFlight) throw new AuditBusyError()
 
     const controller = new AbortController()
+    const startedAt = Date.now()
     const started = (async () => {
       const apiKey = await resolveSecretValue(provider.apiKey)
       const secrets: Array<string | undefined> = [apiKey, ...Object.values(provider.headers ?? {})]
@@ -793,22 +880,62 @@ export function createHttpModelCall(provider: AuditProvider, timeoutMs: number =
         // for endpoints that authenticate with something other than a bearer token.
         for (const [name, value] of Object.entries(provider.headers ?? {})) headers.set(name, value)
 
-        const res = await fetch(url, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
+        const maxTokens = provider.maxTokens ?? DEFAULT_AUDIT_MAX_TOKENS
+        const buildPayload = (limitField: TokenLimitField): Record<string, unknown> => {
+          const payload: Record<string, unknown> = {
             model: provider.model,
             messages: [
               { role: "system", content: system },
               { role: "user", content: prompt },
             ],
             stream: false,
-          }),
-          signal: controller.signal,
-        })
-        const body = await res.text()
-        if (!res.ok) throw new Error(`audit: provider HTTP ${res.status} from ${url}: ${clip(body, 300)}`)
-        return readCompletionText(body, url)
+          }
+          if (maxTokens > 0) {
+            payload[limitField] = maxTokens
+          }
+          if (provider.thinking === false || (provider.thinking === undefined && isOfficialDeepSeekEndpoint(provider))) {
+            payload["thinking"] = { type: "disabled" }
+          } else if (provider.thinking === true) {
+            payload["thinking"] = { type: "enabled" }
+          }
+          if (provider.reasoningEffort !== undefined) {
+            payload["reasoning_effort"] = provider.reasoningEffort
+          }
+          return payload
+        }
+
+        const send = async (limitField: TokenLimitField): Promise<{ ok: boolean; status: number; body: string }> => {
+          const res = await fetch(url, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(buildPayload(limitField)),
+            signal: controller.signal,
+          })
+          return { ok: res.ok, status: res.status, body: await res.text() }
+        }
+
+        let currentField = tokenLimitField
+        let response = await send(currentField)
+        if (!response.ok && maxTokens > 0) {
+          const nextField = fallbackTokenLimitField(response.status, response.body, currentField)
+          if (nextField) {
+            currentField = nextField
+            tokenLimitField = nextField
+            response = await send(currentField)
+          }
+        }
+        if (!response.ok) {
+          throw new Error(`audit: provider HTTP ${response.status} from ${url}: ${clip(response.body, 300)}`)
+        }
+        const { text, usage } = readCompletionResult(response.body, url, Math.max(0, Date.now() - startedAt))
+        if (opts.onUsage) {
+          try {
+            await opts.onUsage(usage)
+          } catch {
+            // Diagnostics are best effort: never fail an audit because logging usage failed.
+          }
+        }
+        return text
       } catch (err) {
         throw new Error(redactSecrets(err instanceof Error ? err.message : String(err), secrets))
       }
@@ -838,8 +965,8 @@ export function createHttpModelCall(provider: AuditProvider, timeoutMs: number =
   }
 }
 
-/** Pull the assistant text out of an OpenAI-compatible response body. */
-function readCompletionText(body: string, url: string): string {
+/** Pull the assistant text and usage metrics out of an OpenAI-compatible response body. */
+function readCompletionResult(body: string, url: string, durationMs: number): { text: string; usage: AuditUsage } {
   let parsed: unknown
   try {
     parsed = JSON.parse(body)
@@ -849,8 +976,38 @@ function readCompletionText(body: string, url: string): string {
   if (!parsed || typeof parsed !== "object") {
     throw new Error(`audit: provider returned no completion object from ${url}: ${clip(body, 200)}`)
   }
-  const content = (parsed as { choices?: Array<{ message?: { content?: unknown } }> }).choices?.[0]?.message?.content
-  if (typeof content === "string" && content.trim().length > 0) return content
+  const obj = parsed as {
+    choices?: Array<{ finish_reason?: unknown; message?: { content?: unknown } }>
+    usage?: {
+      prompt_tokens?: unknown
+      completion_tokens?: unknown
+      prompt_cache_hit_tokens?: unknown
+      prompt_tokens_details?: { cached_tokens?: unknown }
+    }
+  }
+
+  const usage: AuditUsage = { durationMs }
+  if (obj.usage && typeof obj.usage === "object") {
+    if (typeof obj.usage.prompt_tokens === "number") usage.promptTokens = obj.usage.prompt_tokens
+    if (typeof obj.usage.completion_tokens === "number") usage.completionTokens = obj.usage.completion_tokens
+    const cached =
+      typeof obj.usage.prompt_tokens_details?.cached_tokens === "number"
+        ? obj.usage.prompt_tokens_details.cached_tokens
+        : typeof obj.usage.prompt_cache_hit_tokens === "number"
+          ? obj.usage.prompt_cache_hit_tokens
+          : undefined
+    if (cached !== undefined) usage.cachedTokens = cached
+  }
+
+  const choice = obj.choices?.[0]
+  if (choice?.finish_reason === "length") {
+    throw new Error(
+      `audit: provider response was truncated at the output token limit (finish_reason=length) from ${url}. Raise "auditProvider.maxTokens" (or set it to 0 to disable the cap).`,
+    )
+  }
+
+  const content = choice?.message?.content
+  if (typeof content === "string" && content.trim().length > 0) return { text: content, usage }
   if (Array.isArray(content)) {
     const joined = content
       .map((part) => {
@@ -859,7 +1016,7 @@ function readCompletionText(body: string, url: string): string {
         return typeof text === "string" ? text : ""
       })
       .join("")
-    if (joined.trim().length > 0) return joined
+    if (joined.trim().length > 0) return { text: joined, usage }
   }
   throw new Error(`audit: provider returned no text from ${url}: ${clip(body, 200)}`)
 }

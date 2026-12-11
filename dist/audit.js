@@ -234,6 +234,9 @@ async function readAuditState(projectDir) {
             state.lastOutcomeAt = parsed["lastOutcomeAt"];
         if (typeof parsed["lastError"] === "string")
             state.lastError = parsed["lastError"];
+        if (typeof parsed["consecutiveFailures"] === "number" && parsed["consecutiveFailures"] > 0) {
+            state.consecutiveFailures = Math.floor(parsed["consecutiveFailures"]);
+        }
         return state;
     }
     catch {
@@ -320,7 +323,11 @@ export async function runAudit(deps) {
             }
             if (!deps.force) {
                 const last = Date.parse(state.lastAuditAt);
-                if (!Number.isNaN(last) && now().getTime() - last < config.auditIntervalMinutes * 60_000) {
+                const backoffFactor = state.lastOutcome === "failed"
+                    ? Math.pow(2, Math.min(Math.max(0, (state.consecutiveFailures ?? 1) - 1), 6))
+                    : 1;
+                const requiredMs = config.auditIntervalMinutes * backoffFactor * 60_000;
+                if (!Number.isNaN(last) && now().getTime() - last < requiredMs) {
                     guarded = "skipped-interval";
                 }
             }
@@ -329,6 +336,7 @@ export async function runAudit(deps) {
             return guarded;
         // One model call per batch. A failed or unparsable batch fails the whole run
         // before anything is written, so a retry never sees a half-applied audit.
+        const auditStartedMs = Date.now();
         const batches = splitIntoBatches(active, config.auditBatchChars);
         const merged = new Map();
         for (let i = 0; i < batches.length; i++) {
@@ -403,8 +411,9 @@ export async function runAudit(deps) {
                 emitted++;
             }
             const doneAt = now().toISOString();
+            const durationMs = Math.max(0, Date.now() - auditStartedMs);
             await writeAuditState(directory, { lastHash: hash, lastAuditAt: doneAt, lastOutcome: "done", lastOutcomeAt: doneAt });
-            await safeLogInfo(logger, `${findings.length} finding(s) → ${emitted} proposal(s) over ${active.length} entries in ${batches.length} batch(es)`);
+            await safeLogInfo(logger, `${findings.length} finding(s) → ${emitted} proposal(s) over ${active.length} entries in ${batches.length} batch(es) (${durationMs}ms)`);
         });
         if (discarded)
             return "discarded-changed";
@@ -501,12 +510,14 @@ async function recordFailure(deps, message, at) {
     try {
         const state = await readAuditState(deps.directory);
         isNew = state.lastOutcome !== "failed" || state.lastError !== error;
+        const consecutiveFailures = (state.lastOutcome === "failed" ? (state.consecutiveFailures ?? 1) : 0) + 1;
         await writeAuditState(deps.directory, {
             ...state,
             lastAuditAt: at.toISOString(),
             lastOutcome: "failed",
             lastOutcomeAt: at.toISOString(),
             lastError: error,
+            consecutiveFailures,
         });
     }
     catch {
@@ -536,7 +547,7 @@ export async function auditWarning(directory, config) {
         return null;
     const hint = auditFailureHint(state.lastError ?? "", config);
     return [
-        "[memory plugin warning] The last background memory audit FAILED" + (state.lastOutcomeAt ? ` (${state.lastOutcomeAt})` : "") + `: ${state.lastError ?? "(no message)"}`,
+        `[memory plugin warning] The last background memory audit FAILED: ${state.lastError ?? "(no message)"}`,
         hint ?? "Run memory_review for details.",
         "Tell the user about this once, in plain words, and suggest the fix.",
     ].join("\n");
@@ -676,6 +687,56 @@ export function redactSecrets(text, secrets) {
     }
     return out;
 }
+/** Default output cap for direct audit completions (JSON findings list). */
+export const DEFAULT_AUDIT_MAX_TOKENS = 2048;
+/** Format token usage, cache hit rate, and latency into one concise log line. */
+export function formatAuditUsage(usage) {
+    const parts = [`${usage.durationMs}ms`];
+    if (usage.promptTokens !== undefined) {
+        if (usage.cachedTokens !== undefined && usage.promptTokens > 0) {
+            const pct = Math.round((usage.cachedTokens / usage.promptTokens) * 100);
+            parts.push(`in=${usage.promptTokens} (cached=${usage.cachedTokens}, ${pct}%)`);
+        }
+        else {
+            parts.push(`in=${usage.promptTokens}`);
+        }
+    }
+    if (usage.completionTokens !== undefined) {
+        parts.push(`out=${usage.completionTokens}`);
+    }
+    return parts.join(", ");
+}
+function isOfficialDeepSeekEndpoint(provider) {
+    try {
+        const host = new URL(provider.baseUrl.trim()).hostname.toLowerCase();
+        return host === "deepseek.com" || host.endsWith(".deepseek.com");
+    }
+    catch {
+        return false;
+    }
+}
+const MAX_COMPLETION_TOKENS_MODEL_RE = /(?:^|\/)(?:o1|o3|o4|gpt-5)(?:[-.]|$)/i;
+function usesMaxCompletionTokensByDefault(provider) {
+    if (provider.reasoningEffort !== undefined)
+        return true;
+    return MAX_COMPLETION_TOKENS_MODEL_RE.test(provider.model.trim());
+}
+function fallbackTokenLimitField(status, body, attempted) {
+    if (status !== 400 && status !== 422)
+        return null;
+    const lower = body.toLowerCase();
+    const isParamRejection = /unsupported|not supported|unknown|unrecognized|extra_forbidden|invalid/.test(lower);
+    if (attempted === "max_tokens") {
+        if (lower.includes("max_tokens") && (lower.includes("max_completion_tokens") || isParamRejection)) {
+            return "max_completion_tokens";
+        }
+        return null;
+    }
+    if (lower.includes("max_completion_tokens") && (lower.includes("max_tokens") || isParamRejection)) {
+        return "max_tokens";
+    }
+    return null;
+}
 /**
  * Build a ModelCall that talks to an OpenAI-compatible provider directly, using
  * the plugin's own credential. Same timeout and single-flight guard as the
@@ -685,13 +746,17 @@ export function redactSecrets(text, secrets) {
  * Every error path is redacted: the resolved key (and any custom header value)
  * never reaches an error message, the audit log, or the audit state file.
  */
-export function createHttpModelCall(provider, timeoutMs = AUDIT_TIMEOUT_MS) {
+export function createHttpModelCall(provider, timeoutMs = AUDIT_TIMEOUT_MS, opts = {}) {
     const url = chatCompletionsUrl(provider.baseUrl);
     let inFlight = null;
+    let tokenLimitField = usesMaxCompletionTokensByDefault(provider)
+        ? "max_completion_tokens"
+        : "max_tokens";
     return async (system, prompt) => {
         if (inFlight)
             throw new AuditBusyError();
         const controller = new AbortController();
+        const startedAt = Date.now();
         const started = (async () => {
             const apiKey = await resolveSecretValue(provider.apiKey);
             const secrets = [apiKey, ...Object.values(provider.headers ?? {})];
@@ -704,23 +769,62 @@ export function createHttpModelCall(provider, timeoutMs = AUDIT_TIMEOUT_MS) {
                 // for endpoints that authenticate with something other than a bearer token.
                 for (const [name, value] of Object.entries(provider.headers ?? {}))
                     headers.set(name, value);
-                const res = await fetch(url, {
-                    method: "POST",
-                    headers,
-                    body: JSON.stringify({
+                const maxTokens = provider.maxTokens ?? DEFAULT_AUDIT_MAX_TOKENS;
+                const buildPayload = (limitField) => {
+                    const payload = {
                         model: provider.model,
                         messages: [
                             { role: "system", content: system },
                             { role: "user", content: prompt },
                         ],
                         stream: false,
-                    }),
-                    signal: controller.signal,
-                });
-                const body = await res.text();
-                if (!res.ok)
-                    throw new Error(`audit: provider HTTP ${res.status} from ${url}: ${clip(body, 300)}`);
-                return readCompletionText(body, url);
+                    };
+                    if (maxTokens > 0) {
+                        payload[limitField] = maxTokens;
+                    }
+                    if (provider.thinking === false || (provider.thinking === undefined && isOfficialDeepSeekEndpoint(provider))) {
+                        payload["thinking"] = { type: "disabled" };
+                    }
+                    else if (provider.thinking === true) {
+                        payload["thinking"] = { type: "enabled" };
+                    }
+                    if (provider.reasoningEffort !== undefined) {
+                        payload["reasoning_effort"] = provider.reasoningEffort;
+                    }
+                    return payload;
+                };
+                const send = async (limitField) => {
+                    const res = await fetch(url, {
+                        method: "POST",
+                        headers,
+                        body: JSON.stringify(buildPayload(limitField)),
+                        signal: controller.signal,
+                    });
+                    return { ok: res.ok, status: res.status, body: await res.text() };
+                };
+                let currentField = tokenLimitField;
+                let response = await send(currentField);
+                if (!response.ok && maxTokens > 0) {
+                    const nextField = fallbackTokenLimitField(response.status, response.body, currentField);
+                    if (nextField) {
+                        currentField = nextField;
+                        tokenLimitField = nextField;
+                        response = await send(currentField);
+                    }
+                }
+                if (!response.ok) {
+                    throw new Error(`audit: provider HTTP ${response.status} from ${url}: ${clip(response.body, 300)}`);
+                }
+                const { text, usage } = readCompletionResult(response.body, url, Math.max(0, Date.now() - startedAt));
+                if (opts.onUsage) {
+                    try {
+                        await opts.onUsage(usage);
+                    }
+                    catch {
+                        // Diagnostics are best effort: never fail an audit because logging usage failed.
+                    }
+                }
+                return text;
             }
             catch (err) {
                 throw new Error(redactSecrets(err instanceof Error ? err.message : String(err), secrets));
@@ -748,8 +852,8 @@ export function createHttpModelCall(provider, timeoutMs = AUDIT_TIMEOUT_MS) {
         }
     };
 }
-/** Pull the assistant text out of an OpenAI-compatible response body. */
-function readCompletionText(body, url) {
+/** Pull the assistant text and usage metrics out of an OpenAI-compatible response body. */
+function readCompletionResult(body, url, durationMs) {
     let parsed;
     try {
         parsed = JSON.parse(body);
@@ -760,9 +864,28 @@ function readCompletionText(body, url) {
     if (!parsed || typeof parsed !== "object") {
         throw new Error(`audit: provider returned no completion object from ${url}: ${clip(body, 200)}`);
     }
-    const content = parsed.choices?.[0]?.message?.content;
+    const obj = parsed;
+    const usage = { durationMs };
+    if (obj.usage && typeof obj.usage === "object") {
+        if (typeof obj.usage.prompt_tokens === "number")
+            usage.promptTokens = obj.usage.prompt_tokens;
+        if (typeof obj.usage.completion_tokens === "number")
+            usage.completionTokens = obj.usage.completion_tokens;
+        const cached = typeof obj.usage.prompt_tokens_details?.cached_tokens === "number"
+            ? obj.usage.prompt_tokens_details.cached_tokens
+            : typeof obj.usage.prompt_cache_hit_tokens === "number"
+                ? obj.usage.prompt_cache_hit_tokens
+                : undefined;
+        if (cached !== undefined)
+            usage.cachedTokens = cached;
+    }
+    const choice = obj.choices?.[0];
+    if (choice?.finish_reason === "length") {
+        throw new Error(`audit: provider response was truncated at the output token limit (finish_reason=length) from ${url}. Raise "auditProvider.maxTokens" (or set it to 0 to disable the cap).`);
+    }
+    const content = choice?.message?.content;
     if (typeof content === "string" && content.trim().length > 0)
-        return content;
+        return { text: content, usage };
     if (Array.isArray(content)) {
         const joined = content
             .map((part) => {
@@ -773,7 +896,7 @@ function readCompletionText(body, url) {
         })
             .join("");
         if (joined.trim().length > 0)
-            return joined;
+            return { text: joined, usage };
     }
     throw new Error(`audit: provider returned no text from ${url}: ${clip(body, 200)}`);
 }
