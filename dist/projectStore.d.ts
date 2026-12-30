@@ -36,7 +36,7 @@
  * developer checkout into it, excluding lock files. A hard reset does not remove
  * untracked files, so staged proposals and audit state survive refreshes.
  *
- * Only refresh *timing* is cached (see `DEFAULT_REFRESH_INTERVAL_MS`): the root
+ * Refresh timing and activation order are cached outside the checkout. The root
  * is a single filesystem path, never mirrored, overlaid or copied. Refreshes are
  * serialized by a lock under `<base>/.locks/`, outside every worktree so no
  * reset or cleanup can remove it.
@@ -78,6 +78,8 @@ export type ProjectStoreResolution = {
     detail?: string;
 };
 export type ProjectStoreOptions = {
+    /** Allow host startup to continue while local history is being indexed. */
+    deferOrder?: boolean;
     /** Home directory the base path is derived from (tests inject a temp home). */
     home?: string;
     /** Absolute base directory override (tests inject a temp base). */
@@ -138,6 +140,8 @@ export declare function managedName(repository: string): string;
 /** All paths of one managed store. */
 export declare function managedPaths(repository: string, base: string): ManagedPaths;
 export type GlobalStoreOptions = {
+    /** Allow host startup to continue while local history is being indexed. */
+    deferOrder?: boolean;
     /** Home directory the lock base path is derived from (tests inject a temp home). */
     home?: string;
     /** Absolute lock base directory override (tests inject a temp base). */
@@ -227,6 +231,8 @@ export declare function assertAccessBoundary(access: ProjectStoreAccess): Promis
     ok: false;
     detail: string;
 }>;
+/** Prompt reads run under the existing lease and never invoke Git for ordering. */
+export declare function storeActivationOrder(access: ProjectStoreAccess): Promise<string[] | undefined>;
 /**
  * Whether a lease's owner may be displaced.
  *

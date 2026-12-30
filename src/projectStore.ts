@@ -4,6 +4,8 @@ import os from "os"
 import path from "path"
 import crypto from "crypto"
 import { execFile } from "child_process"
+import { computeActivationOrder, readActivationOrder, writeActivationOrder } from "./activationOrder.js"
+import { activeDir } from "./storage.js"
 
 /**
  * The plugin-managed project store.
@@ -43,7 +45,7 @@ import { execFile } from "child_process"
  * developer checkout into it, excluding lock files. A hard reset does not remove
  * untracked files, so staged proposals and audit state survive refreshes.
  *
- * Only refresh *timing* is cached (see `DEFAULT_REFRESH_INTERVAL_MS`): the root
+ * Refresh timing and activation order are cached outside the checkout. The root
  * is a single filesystem path, never mirrored, overlaid or copied. Refreshes are
  * serialized by a lock under `<base>/.locks/`, outside every worktree so no
  * reset or cleanup can remove it.
@@ -84,7 +86,12 @@ export const defaultGitRun: GitRun = (args, cwd) =>
         cwd,
         timeout: GIT_TIMEOUT_MS,
         maxBuffer: 16 * 1024 * 1024,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+        env: {
+          ...process.env,
+          GIT_TERMINAL_PROMPT: "0",
+          // Missing history in a partial clone must not trigger an implicit fetch.
+          ...(["log", "rev-list"].includes(args[0] ?? "") ? { GIT_NO_LAZY_FETCH: "1" } : {}),
+        },
       },
       (err, stdout, stderr) => {
         if (err) {
@@ -121,6 +128,8 @@ export type ProjectStoreResolution = {
 }
 
 export type ProjectStoreOptions = {
+  /** Allow host startup to continue while local history is being indexed. */
+  deferOrder?: boolean
   /** Home directory the base path is derived from (tests inject a temp home). */
   home?: string
   /** Absolute base directory override (tests inject a temp base). */
@@ -236,6 +245,8 @@ const cache = new Map<string, CacheEntry>()
 const inflight = new Map<string, Promise<ProjectStoreResolution>>()
 
 export type GlobalStoreOptions = {
+  /** Allow host startup to continue while local history is being indexed. */
+  deferOrder?: boolean
   /** Home directory the lock base path is derived from (tests inject a temp home). */
   home?: string
   /** Absolute lock base directory override (tests inject a temp base). */
@@ -347,6 +358,7 @@ export async function resolveProjectStore(
 
   const job = (async (): Promise<ProjectStoreResolution> => {
     let result: ProjectStoreResolution
+    let ordering: Promise<void> | undefined
     try {
       result = await withProjectStoreAccess(access, async () => {
         if (
@@ -362,9 +374,11 @@ export async function resolveProjectStore(
         const refreshed = await initializeOrRefresh({ repository, identity, paths, git })
         if (refreshed.status === "managed") {
           await writeRefreshStamp(access)
+          ordering = refreshActivationOrder(access, refreshed.root, git)
         }
         return refreshed
       })
+      if (!opts.deferOrder) await ordering
     } catch (err) {
       // Serialization timed out or a lock I/O failed. A previous complete root
       // is the best answer *only* when no incomplete-refresh marker is pending:
@@ -463,6 +477,7 @@ export async function refreshGlobalStore(
   const job = (async (): Promise<GlobalStoreResolution> => {
     await fs.mkdir(base, { recursive: true })
     let detail: string | undefined
+    let ordering: Promise<void> | undefined
     try {
       detail = await withProjectStoreAccess(access, async () => {
         if (opts.crossProcessThrottle && !opts.forceRefresh && interval > 0 && (await isRecentlyRefreshed(access, interval))) {
@@ -471,9 +486,11 @@ export async function refreshGlobalStore(
         const errDetail = await fastForwardGlobalClone(canonicalRoot, git)
         if (errDetail === undefined) {
           await writeRefreshStamp(access)
+          ordering = refreshActivationOrder(access, canonicalRoot, git)
         }
         return errDetail
       })
+      if (!opts.deferOrder) await ordering
     } catch (err) {
       detail = message(err)
     }
@@ -1581,6 +1598,36 @@ function leasePath(access: ProjectStoreAccess): string {
 
 function refreshStampPath(access: ProjectStoreAccess): string {
   return path.join(access.base, LOCK_DIR, `${access.name}.refreshed`)
+}
+
+function orderPath(access: ProjectStoreAccess): string {
+  return path.join(access.base, LOCK_DIR, `${access.name}.order.json`)
+}
+
+/** Prompt reads run under the existing lease and never invoke Git for ordering. */
+export async function storeActivationOrder(access: ProjectStoreAccess): Promise<string[] | undefined> {
+  return (await readActivationOrder(orderPath(access)))?.ids
+}
+
+/** Start with a verified checkout, release the refresh lease during the history
+ * walk, then publish only if this is still the same complete store revision. */
+async function refreshActivationOrder(access: ProjectStoreAccess, root: string, git: GitRun): Promise<void> {
+  try {
+    const file = orderPath(access)
+    const previous = await readActivationOrder(file)
+    if (!previous?.ids.length && (await lstatKind(activeDir(root))) !== "dir") return
+    const tip = await headSha(root, git)
+    if (!tip || previous?.tip === tip) return
+    const order = await computeActivationOrder(root, tip, previous, git)
+    await withProjectStoreAccess(access, async () => {
+      if (!(await assertAccessBoundary(access)).ok) return
+      if (!access.directRoot && (await pendingRefreshForAccess(access))) return
+      if ((await headSha(root, git)) !== tip) return
+      await writeActivationOrder(file, order)
+    })
+  } catch {
+    // History and local ordering metadata are optional. Retry on the next refresh.
+  }
 }
 
 async function isRecentlyRefreshed(access: ProjectStoreAccess, interval: number): Promise<boolean> {

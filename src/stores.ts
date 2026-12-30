@@ -18,6 +18,9 @@ import {
 
 export { StoreAccessError, type StoreAccessOptions }
 
+/** OpenCode's interactive startup and tools must not wait for history indexing. */
+export const DEFER_ORDER = { project: { deferOrder: true }, global: { deferOrder: true } } as const
+
 /**
  * A memory store: a directory laid out exactly like a project's `memory/`
  * folder, with `memory/active/`, `memory/retired/` and a machine-local

@@ -48,7 +48,7 @@ function section(block, heading, next) {
 }
 const longTitle = (label) => `${label}: ${"细节".repeat(30)}`;
 describe("buildIndexLines", () => {
-    it("emits one line per memory, sorted by id", () => {
+    it("emits one line per memory, sorted by id when history is unavailable", () => {
         const lines = buildIndexLines([mem("mem-bbbbbbbb", "B"), mem("mem-aaaaaaaa", "A")]);
         assert.deepEqual(lines, ["[mem-aaaaaaaa] A", "[mem-bbbbbbbb] B"]);
     });
@@ -56,6 +56,60 @@ describe("buildIndexLines", () => {
         const lines = buildIndexLines([{ ...mem("mem-aaaaaaaa", "Title"), body: "secret body text" }]);
         assert.deepEqual(lines, ["[mem-aaaaaaaa] Title"]);
     });
+});
+function prefixLength(a, b) {
+    let i = 0;
+    while (i < a.length && a[i] === b[i])
+        i++;
+    return i;
+}
+function listing(scope, letters) {
+    const memories = [...letters].map(letter => mem("mem-" + letter.repeat(8), scope + " rule " + letter));
+    return { scope, memories, omitted: 0, unavailable: false };
+}
+describe("prompt prefix after activation", () => {
+    for (const render of [buildSystemPrompt, buildReadOnlySystemPrompt]) {
+        for (const scope of ["global", "project"]) {
+            it(`${render.name} preserves ${scope} lines for beginning, middle and end IDs`, (t) => {
+                const initial = { global: listing("global", "bd"), project: listing("project", "bd") };
+                const before = render(initial, 10000, 0.7);
+                const last = scope + " rule d";
+                const end = before.indexOf(last) + last.length;
+                assert.ok(end >= last.length);
+                for (const letter of ["a", "c", "e"]) {
+                    const next = listing(scope, "bd" + letter);
+                    const baseline = render({ ...initial, [scope]: next }, 10000, 0.7);
+                    const ranked = { ...next, activationOrder: next.memories.map(m => m.id) };
+                    const after = render({ ...initial, [scope]: ranked }, 10000, 0.7);
+                    const shuffled = { ...ranked, memories: [...ranked.memories].reverse() };
+                    assert.equal(render({ ...initial, [scope]: shuffled }, 10000, 0.7), after);
+                    assert.ok(after.indexOf(scope + " rule " + letter) > end);
+                    const oldPrefix = prefixLength(before, baseline);
+                    const newPrefix = prefixLength(before, after);
+                    assert.ok(newPrefix >= end);
+                    if (letter === "e")
+                        assert.equal(after, baseline);
+                    else
+                        assert.ok(newPrefix > oldPrefix);
+                    t.diagnostic(`${letter}: ${oldPrefix} -> ${newPrefix} matching characters`);
+                }
+            });
+        }
+        it(`${render.name} keeps the old subset and notice only in sections that overflow`, () => {
+            const reversed = (s) => ({ ...s, activationOrder: s.memories.map(m => m.id).reverse() });
+            for (const [g, p] of [["abcdefghijklmnop", "a"], ["a", "abcdefghijklmnop"], ["abcdefghijklmnop", "abcdefghijklmnop"]]) {
+                const global = listing("global", g);
+                const project = listing("project", p);
+                const baseline = render({ global, project }, 340, 0.7);
+                assert.match(baseline, /showing \d+/);
+                assert.equal(render({ global: reversed(global), project: reversed(project) }, 340, 0.7), baseline);
+            }
+            const global = listing("global", "abcdefghijklmnop");
+            const project = listing("project", "ad");
+            const mixed = render({ global: reversed(global), project: reversed(project) }, 340, 0.7);
+            assert.match(mixed, /global rule a[\s\S]*showing \d+[\s\S]*project rule d[\s\S]*project rule a/);
+        });
+    }
 });
 describe("loadPromptBlock: unavailable project store", () => {
     it("shows the project index as unavailable, never as empty, and still indexes global", async () => {

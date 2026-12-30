@@ -3,6 +3,8 @@ import os from "os";
 import path from "path";
 import { assertAccessBoundary, pendingRefreshForAccess, refreshGlobalStore, resolveProjectStore, StoreAccessError, withProjectStoreAccess, } from "./projectStore.js";
 export { StoreAccessError };
+/** OpenCode's interactive startup and tools must not wait for history indexing. */
+export const DEFER_ORDER = { project: { deferOrder: true }, global: { deferOrder: true } };
 /** Expand a leading `~` (or `~/`); anything else is returned unchanged. */
 export function expandHome(value, home = os.homedir()) {
     if (value === "~")

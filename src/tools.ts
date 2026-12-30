@@ -19,6 +19,7 @@ import { describePublishStatus } from "./publishState.js"
 import { readMemories } from "./readMemory.js"
 import {
   availableStores,
+  DEFER_ORDER,
   globalProblemToolMessage,
   projectProblemToolMessage,
   resolveStores,
@@ -176,7 +177,7 @@ export type StoreResolver = (directory: string) => Promise<StoreSet>
 export function createMemoryTools(
   config: PluginConfig,
   logger: Logger,
-  resolve: StoreResolver = (directory) => resolveStores(directory, config),
+  resolve: StoreResolver = (directory) => resolveStores(directory, config, DEFER_ORDER),
 ): MemoryToolSet {
   // ── memory_propose ────────────────────────────────────────────────────────
 

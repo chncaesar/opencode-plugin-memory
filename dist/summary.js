@@ -1,5 +1,6 @@
 import { activeDir, listActiveMemoriesForIndex } from "./storage.js";
 import { MEMORY_WRITE_POLICY } from "./prompt.js";
+import { storeActivationOrder } from "./projectStore.js";
 import { globalProblemPrompt, projectProblemPrompt, StoreAccessError, usableProjectStore, withStoreAccess, } from "./stores.js";
 const MEMORY_SYSTEM_INTRO = [
     "<!-- opencode-plugin-memory: PR-gated memory system (global + project) -->",
@@ -21,14 +22,26 @@ const READ_ONLY_MEMORY_INTRO = [
 const INDEX_UNAVAILABLE = "(memory index unavailable this turn — the store could not be read; continue without it)";
 const LEGACY_IMPORT_DEFERRED = "Legacy memory file detected for this repository. Automatic import is deferred for the managed project store, and the legacy file is left untouched. Entries in it are not active memories.";
 /**
- * One `[mem-XXXX] Title` line per memory, ordered by id so the prompt is stable
- * across runs. Titles and ids only: full bodies stay on disk and load lazily
- * through `memory_read`.
+ * Active titles only. Unknown IDs sort after known activations, in ID order,
+ * including when history is unavailable or a background rebuild is pending.
  */
-export function buildIndexLines(memories) {
+export function buildIndexLines(memories, activationOrder = []) {
+    const ranks = new Map(activationOrder.map((id, index) => [id, index]));
     return [...memories]
-        .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-        .map((m) => `[${m.id}] ${m.title}`);
+        .sort((a, b) => {
+        const delta = (ranks.get(a.id) ?? ranks.size) - (ranks.get(b.id) ?? ranks.size);
+        return delta || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    })
+        .map(indexLine);
+}
+function indexLine(m) {
+    return `[${m.id}] ${m.title}`;
+}
+/** Total length does not depend on ordering. Decide on overflow before sorting. */
+function sectionSize(listing) {
+    if (listing.unavailable || !listing.memories.length)
+        return 0;
+    return listing.memories.reduce((size, memory, i) => size + indexLine(memory).length + (i ? 1 : 0), 0);
 }
 /** Characters used by the first `count` lines, including the newlines between them. */
 function costOf(lines, count) {
@@ -51,10 +64,10 @@ function fitCount(lines, budget) {
 function truncationNotice(total, shown) {
     return `… (${total} active memories; showing ${shown} — use memory_read for the full list)`;
 }
-function renderLines(lines, budget) {
+function renderLines(lines, budget, size) {
+    if (size <= budget)
+        return { text: lines.join("\n"), used: size };
     const fits = fitCount(lines, budget);
-    if (fits === lines.length)
-        return { text: lines.join("\n"), used: costOf(lines, lines.length) };
     // Reserve room for the notice. Its digit count can change once `shown`
     // shrinks, so measure with the conservative (larger) estimate and accept a
     // one-character difference.
@@ -65,21 +78,21 @@ function renderLines(lines, budget) {
     const text = kept.length > 0 ? `${kept.join("\n")}\n${finalNotice}` : finalNotice;
     return { text, used: costOf(lines, shown) + finalNotice.length + (kept.length > 0 ? 1 : 0) };
 }
-function renderBody(listing, lines, budget) {
+function renderBody(listing, budget, size = sectionSize(listing)) {
     if (listing.unavailable)
         return { text: INDEX_UNAVAILABLE, used: 0 };
-    if (lines.length === 0)
+    if (listing.memories.length === 0)
         return { text: "(no active memories)", used: 0 };
-    const rendered = renderLines(lines, budget);
+    // Keep the pre-existing selection and notice for overflowing sections (#34).
+    const lines = buildIndexLines(listing.memories, size <= budget ? listing.activationOrder : undefined);
+    const rendered = renderLines(lines, budget, size);
     if (listing.omitted <= 0)
         return rendered;
     const suffix = `\n… (${listing.omitted} memory file${listing.omitted === 1 ? "" : "s"} could not be read and ${listing.omitted === 1 ? "is" : "are"} omitted from this index)`;
     return { text: rendered.text + suffix, used: rendered.used };
 }
 function renderStoreSections(input, maxChars, share) {
-    const projectLines = input.project.unavailable ? [] : buildIndexLines(input.project.memories);
-    const globalAvailable = input.global !== undefined && !input.global.unavailable;
-    const globalLines = globalAvailable ? buildIndexLines(input.global.memories) : [];
+    const projectSize = sectionSize(input.project);
     const reserve = Math.ceil(maxChars * (1 - share));
     let globalPart;
     let projectBudget = maxChars;
@@ -90,13 +103,13 @@ function renderStoreSections(input, maxChars, share) {
         globalPart = { text: input.globalNotice ?? INDEX_UNAVAILABLE, used: 0 };
     }
     else {
-        const globalBudget = Math.max(0, maxChars - Math.min(costOf(projectLines, projectLines.length), reserve));
-        globalPart = renderBody(input.global, globalLines, globalBudget);
+        const globalBudget = Math.max(0, maxChars - Math.min(projectSize, reserve));
+        globalPart = renderBody(input.global, globalBudget);
         projectBudget = Math.max(0, maxChars - globalPart.used);
     }
     const projectPart = input.project.unavailable && input.projectNotice
         ? { text: input.projectNotice, used: 0 }
-        : renderBody(input.project, projectLines, projectBudget);
+        : renderBody(input.project, projectBudget, projectSize);
     return { globalText: globalPart.text, projectText: projectPart.text };
 }
 /**
@@ -163,11 +176,15 @@ function causeCode(err) {
 /** Tolerant read of one store for the prompt: never throws. */
 async function readListing(store, onProblems) {
     try {
-        const listing = await listActiveMemoriesForIndex(store.root);
+        const [listing, activationOrder] = await Promise.all([
+            listActiveMemoriesForIndex(store.root),
+            store.access ? storeActivationOrder(store.access) : undefined,
+        ]);
         await reportProblems(onProblems, listing.problems);
         return {
             scope: store.scope,
             memories: listing.memories,
+            ...(activationOrder ? { activationOrder } : {}),
             omitted: listing.problems.length,
             unavailable: listing.folderUnreadable,
         };

@@ -5,7 +5,7 @@ import { processStagingOnce } from "./bot.js";
 import { describeAuditStatus } from "./audit.js";
 import { describePublishStatus } from "./publishState.js";
 import { readMemories } from "./readMemory.js";
-import { availableStores, globalProblemToolMessage, projectProblemToolMessage, resolveStores, StoreAccessError, usableProjectStore, withStoreAccess, } from "./stores.js";
+import { availableStores, DEFER_ORDER, globalProblemToolMessage, projectProblemToolMessage, resolveStores, StoreAccessError, usableProjectStore, withStoreAccess, } from "./stores.js";
 // Use the zod instance bundled with @opencode-ai/plugin to avoid version conflicts
 const z = tool.schema;
 const ID_SCHEMA = z.string().regex(/^mem-[A-Za-z0-9_-]{8}$/);
@@ -122,7 +122,7 @@ To REPLACE an existing active memory, pass its ID in supersedes; the replacement
  * any tool. An unavailable project store is never used as a write or read
  * target; project-scoped calls return an actionable message instead.
  */
-export function createMemoryTools(config, logger, resolve = (directory) => resolveStores(directory, config)) {
+export function createMemoryTools(config, logger, resolve = (directory) => resolveStores(directory, config, DEFER_ORDER)) {
     // ── memory_propose ────────────────────────────────────────────────────────
     const memory_propose = tool({
         description: PROPOSE_DESCRIPTION,

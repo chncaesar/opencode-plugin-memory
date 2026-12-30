@@ -3,7 +3,7 @@ import { DEFAULT_CONFIG, type AuditProvider, type PluginConfig, type ReasoningEf
 import { createMemoryTools } from "./tools.js"
 import { buildSystemPrompt, loadPromptBlock } from "./summary.js"
 import { listStagedProposals } from "./storage.js"
-import { availableStores, resolveStores, withStoreAccess, type Store } from "./stores.js"
+import { availableStores, DEFER_ORDER, resolveStores, withStoreAccess, type Store } from "./stores.js"
 import { createLogger, type Logger } from "./logging.js"
 import { hasLegacyMemorySource, migrateProjectMemory } from "./migrate.js"
 import {
@@ -171,7 +171,7 @@ const backgroundRefreshes = new Set<string>()
 function triggerBackgroundRefresh(directory: string, config: PluginConfig, logger: Logger): void {
   if (backgroundRefreshes.has(directory)) return
   backgroundRefreshes.add(directory)
-  void resolveStores(directory, config, { crossProcessThrottle: true })
+  void resolveStores(directory, config, { crossProcessThrottle: true, ...DEFER_ORDER })
     .then(async (refreshed) => {
       if (refreshed.projectProblem) {
         await logger.error("background-refresh", `project store ${refreshed.projectProblem}`)
@@ -206,7 +206,7 @@ async function injectMemoryBlock(directory: string, config: PluginConfig, logger
       // First-time repo (managed worktree not initialized yet) or pending recovery:
       // initialize once synchronously so turn 1 has project memory instead of a
       // false "unavailable" warning. Subsequent turns hit the fast localOnly path.
-      stores = await resolveStores(directory, config, { crossProcessThrottle: true })
+      stores = await resolveStores(directory, config, { crossProcessThrottle: true, ...DEFER_ORDER })
       refreshedSynchronously = true
     }
     // Managed Git stores never auto-import a legacy MEMORY.md (it would become
@@ -302,7 +302,7 @@ export const server: Plugin = async (input: PluginInput, options?: PluginOptions
   // state, staging, bot lock) must use that root, and the developer checkout is
   // input only. All hooks resolve through the same function, so they converge on
   // the same root.
-  const stores = await resolveStores(directory, config)
+  const stores = await resolveStores(directory, config, DEFER_ORDER)
   // Never create runtime files inside a store root that could not be proven:
   // that would turn an uninitialized path into a half-populated one.
   const logger = createLogger(stores.project.root, config.enableLog && !stores.projectProblem)
@@ -372,7 +372,7 @@ export const server: Plugin = async (input: PluginInput, options?: PluginOptions
     // ── Background audit: run after a session goes idle, once per store ────
     event: async ({ event }) => {
       if (event.type !== "session.idle") return
-      const stores = await resolveStores(directory, config)
+      const stores = await resolveStores(directory, config, DEFER_ORDER)
       for (const store of availableStores(stores)) {
         schedulerFor(store).onSessionIdle(event.properties.sessionID)
       }
@@ -487,7 +487,7 @@ export async function setup(ctx: V2Context): Promise<() => Promise<void>> {
 
   // See `server`: resolve the managed project store before anything writes to a
   // runtime path; legacy conversion is deferred for managed Git stores.
-  const stores = await resolveStores(directory, config)
+  const stores = await resolveStores(directory, config, DEFER_ORDER)
   // Never create runtime files inside a store root that could not be proven:
   // that would turn an uninitialized path into a half-populated one.
   const logger = createLogger(stores.project.root, config.enableLog && !stores.projectProblem)
@@ -548,7 +548,7 @@ export async function setup(ctx: V2Context): Promise<() => Promise<void>> {
   if (config.backgroundAudit) {
     registrations.push(
       await ctx.session.hook("experimental.idle", async (event: { sessionID: string }) => {
-        const stores = await resolveStores(directory, config)
+        const stores = await resolveStores(directory, config, DEFER_ORDER)
         for (const store of availableStores(stores)) {
           schedulerFor(store).onSessionIdle(event.sessionID)
         }

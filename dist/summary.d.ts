@@ -5,6 +5,8 @@ import { type StoreSet } from "./stores.js";
 export type ScopeListing = {
     scope: Scope;
     memories: Memory[];
+    /** A local ordering hint, never a source of entries or title text. */
+    activationOrder?: readonly string[];
     /** Readable entries skipped because their file was unreadable or invalid. */
     omitted: number;
     /** The folder itself could not be listed, so an empty list means failure, not absence. */
@@ -21,11 +23,10 @@ export type PromptInput = {
     legacyNotice?: string;
 };
 /**
- * One `[mem-XXXX] Title` line per memory, ordered by id so the prompt is stable
- * across runs. Titles and ids only: full bodies stay on disk and load lazily
- * through `memory_read`.
+ * Active titles only. Unknown IDs sort after known activations, in ID order,
+ * including when history is unavailable or a background rebuild is pending.
  */
-export declare function buildIndexLines(memories: Memory[]): string[];
+export declare function buildIndexLines(memories: Memory[], activationOrder?: readonly string[]): string[];
 /**
  * Build the block injected into every system prompt: the static introduction
  * and writing policy first (so prompt caching keeps a stable prefix across

@@ -1,6 +1,15 @@
 import type { PluginConfig, Scope } from "./types.js";
 import { StoreAccessError, type GlobalStoreOptions, type ProjectStoreAccess, type ProjectStoreOptions, type ProjectStoreProblem, type StoreAccessOptions } from "./projectStore.js";
 export { StoreAccessError, type StoreAccessOptions };
+/** OpenCode's interactive startup and tools must not wait for history indexing. */
+export declare const DEFER_ORDER: {
+    readonly project: {
+        readonly deferOrder: true;
+    };
+    readonly global: {
+        readonly deferOrder: true;
+    };
+};
 /**
  * A memory store: a directory laid out exactly like a project's `memory/`
  * folder, with `memory/active/`, `memory/retired/` and a machine-local

@@ -8,6 +8,8 @@ import defaultExport from "./index.js";
 import { activeDir, listActiveMemories, stagingDir, writeMemoryFile, writeProposal } from "./storage.js";
 import { recordPublishFailure, recordPublishSuccess } from "./publishState.js";
 import { auditWarning, AuditBusyError, createAuditScheduler, serializeModelCall } from "./audit.js";
+import { defaultGitRun, resetProjectStoreCache } from "./projectStore.js";
+import { resolveStores } from "./stores.js";
 async function withDir(fn) {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "mem-index-"));
     try {
@@ -433,6 +435,43 @@ describe("V2 entry", () => {
             const m = mockCtx(dir, { backgroundAudit: false });
             await setup(m.ctx);
             assert.equal(m.hooks["experimental.idle"], undefined);
+        });
+    });
+    it("captures the V2 context in merge order without disclosing private bodies or other projects", async (t) => {
+        await withDir(async (dir) => {
+            const home = path.join(dir, "isolated-home");
+            t.mock.method(os, "homedir", () => home);
+            const repo = path.join(dir, "repo");
+            await defaultGitRun(["init", "-q", "-b", "main", repo], dir);
+            for (const id of ["mem-zzzzzzzz", "mem-aaaaaaaa"]) {
+                await writeMemoryFile(activeDir(repo), { id, title: "Rule " + id, body: "SYNTHETIC-PRIVATE-BODY" });
+                await defaultGitRun(["add", "memory"], repo);
+                await defaultGitRun(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", id], repo);
+            }
+            const other = path.join(dir, "other");
+            await writeMemoryFile(activeDir(other), { id: "mem-zzzzzzzz", title: "OTHER-PROJECT", body: "Other" });
+            const config = resolveConfig({ ...PROJECT_ONLY, backgroundAudit: false });
+            await resolveStores(repo, config, { home });
+            for (const directory of [repo, other]) {
+                const m = mockCtx(directory, { backgroundAudit: false });
+                const cleanup = await setup(m.ctx);
+                try {
+                    const request = { system: [{ type: "text", text: "Host instructions" }] };
+                    await m.hooks["context"](request);
+                    const captured = JSON.parse(JSON.stringify(request));
+                    assert.equal(captured.system.length, 2);
+                    assert.equal(captured.system[0].text, "Host instructions");
+                    const text = captured.system[1].text;
+                    assert.ok(!text.includes("SYNTHETIC-PRIVATE-BODY"));
+                    assert.equal(text.includes("OTHER-PROJECT"), directory === other);
+                    const titles = [...text.matchAll(/^\[(mem-\w{8})\] Rule /gm)].map(match => match[1]);
+                    assert.deepEqual(titles, directory === repo ? ["mem-zzzzzzzz", "mem-aaaaaaaa"] : []);
+                }
+                finally {
+                    await cleanup();
+                }
+            }
+            resetProjectStoreCache();
         });
     });
     it("keeps the memory context working when the active store cannot be read", async () => {
