@@ -91,6 +91,9 @@ The `auditProvider` fields are:
 | `apiKey` | Yes | API key, or a reference such as `{env:MEMORY_AUDIT_API_KEY}` or `{file:~/.secrets/audit-key}`. |
 | `model` | Yes | Model identifier accepted by that provider. |
 | `headers` | No | Object of additional HTTP request headers, for providers that require them. |
+| `maxTokens` | No | Maximum reply length for each audit request. The default is 2048 tokens. Set it to 0 to let the provider choose the limit. |
+| `thinking` | No | Set to `true` or `false` on providers that support thinking mode. By default the plugin disables it on official DeepSeek endpoints and leaves other providers unchanged. |
+| `reasoningEffort` | No | Optional reasoning level for providers that support it. Choose `none`, `minimal`, `low`, `medium` or `high`. The plugin omits this setting by default. |
 
 For example, add `"headers": { "X-Provider-Header": "value" }` inside `auditProvider` only when your provider requires it. A custom `Authorization` header replaces the bearer authorization generated from `apiKey`; it is not added alongside it. Treat authentication headers as secrets and do not commit them.
 

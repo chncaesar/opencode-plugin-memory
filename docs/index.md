@@ -19,4 +19,4 @@ The agent never writes shared truth. It can only drop a proposal file into a mac
 - [Use memories in Antigravity]({% link antigravity.md %}) if you also want Antigravity sessions to read your PR-approved memories (optional, read-only).
 - [Tell the agent what is worth remembering]({% link propose.md %}). It proposes the memory and opens the pull request; you only [review and merge it]({% link publish.md %}).
 
-This guide covers version 0.8.1.
+This guide covers version 0.9.5. See [how new titles appear in the memory index]({% link later-sessions.md %}).
