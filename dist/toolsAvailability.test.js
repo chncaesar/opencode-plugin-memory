@@ -162,7 +162,7 @@ describe("tools: unavailable project store", () => {
             assert.equal(retire.title, "Project memory unavailable");
             const publish = await run(tools.memory_publish, {}, dev);
             assert.match(publish.output, /Project store: unavailable/i);
-            const read = await run(tools.memory_read, {}, dev);
+            const read = await run(tools.memory_read, { ids: ["project:mem-aaaaaaaa"] }, dev);
             assert.match(read.output, /Project store: unavailable/i);
             const review = await run(tools.memory_review, {}, dev);
             assert.match(review.output, /## Project store/);
@@ -194,7 +194,10 @@ describe("tools: unavailable project store", () => {
                 globalPath: globalRoot,
             };
             const tools = createMemoryTools(DEFAULT_CONFIG, logger, async () => stores);
-            const read = await run(tools.memory_read, {}, root);
+            const unspecified = await run(tools.memory_read, { ids: ["mem-gggggggg"] }, root);
+            assert.doesNotMatch(unspecified.output, /global body/);
+            assert.match(unspecified.output, /指定记忆库/);
+            const read = await run(tools.memory_read, { ids: ["global:mem-gggggggg", "project:mem-aaaaaaaa"] }, root);
             assert.match(read.output, /\[mem-gggggggg\] Global rule/);
             assert.match(read.output, /Project store: unavailable/i);
             const propose = await run(tools.memory_propose, { title: "New global rule", content: "usable" }, root);

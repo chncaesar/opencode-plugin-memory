@@ -419,6 +419,13 @@ describe("V2 entry", () => {
             assert.deepEqual(Object.keys(m.tools).sort(), [
                 "memory_delete", "memory_propose", "memory_publish", "memory_read", "memory_review", "memory_update",
             ]);
+            const reader = m.tools["memory_read"];
+            const ids = ["project:mem-aaaa0001"];
+            assert.equal(reader.input.safeParse({}).success, false);
+            assert.equal(reader.input.safeParse({ ids: [] }).success, false);
+            assert.equal(reader.input.safeParse({ ids, query: "ignored?" }).success, false);
+            assert.equal(reader.input.safeParse({ ids }).success, true);
+            assert.match((await reader.execute({ ids })).content, /Ancient rule/);
             const added = await m.tools["memory_propose"].execute({ title: "Rule three", content: "three" });
             assert.match(added.content, /Proposed \[mem-/);
             const event = { sessionID: "s1", system: [] };

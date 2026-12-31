@@ -35,7 +35,7 @@ The command writes the full path of the `node` that runs it and of the installed
 
 - **Instant index at session start**: When a new Antigravity session opens, the hook reads your local global store and the current repository's managed project store and injects only active memory IDs and titles. Startup never waits for remote Git fetches.
 - **Background refresh**: After emitting the index, the hook triggers a background refresh (throttled across concurrent windows) so newly merged pull requests appear in later reads and future sessions.
-- **On-demand full reading**: When a title in the index is relevant to your task, Antigravity calls `memory_read` through MCP to load the full memory body. It passes the current workspace path automatically so project memories stay isolated per repository.
+- **On-demand full reading**: The startup instructions ask Antigravity to fetch relevant entries together using [exact IDs]({% link reference.md %}). Project reads require the current workspace path. Keyword and unfiltered reads are no longer available. The startup index remains a snapshot. Start a new session after a refresh to see newly added titles.
 - **Graceful degradation**: If a repository is opened for the first time (before its managed project store is ready) or one store is busy refreshing, startup still proceeds immediately and the other store remains readable.
 
 ## Optional settings

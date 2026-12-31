@@ -51,8 +51,11 @@ Also using Google Antigravity? You can read the exact same global and project me
 npm install
 npm run typecheck   # type-check only, no emit
 npm run build       # compile to dist/
-npm test            # compile + run unit tests (Node built-in runner)
+npm run test:unit   # fast tests without OpenCode
+npm test            # all tests, requires OpenCode 2.x on PATH
 ```
+
+See the [offline test guide](eval/offline/README.md) for the unified report and host prerequisites.
 
 Contributions are welcome through GitHub issues and pull requests. Run `npm test` before opening a PR.
 

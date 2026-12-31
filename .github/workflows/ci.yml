@@ -23,6 +23,13 @@ jobs:
           node-version: '22'
       - run: npm ci
       - run: npm run typecheck
+      - run: npm install --global opencode-ai@2.5.1
       - run: npm test
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: plugin-tests
+          path: outputs/plugin-tests.md
+          if-no-files-found: error
       - name: Verify committed build
         run: git diff --exit-code -- dist

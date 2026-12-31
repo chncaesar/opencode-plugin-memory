@@ -6,22 +6,20 @@ export declare const MEMORY_READ_TOOL: {
     readonly description: string;
     readonly inputSchema: {
         readonly type: "object";
+        readonly required: readonly ["ids"];
         readonly properties: {
             readonly ids: {
                 readonly type: "array";
+                readonly minItems: 1;
                 readonly items: {
                     readonly type: "string";
                 };
-                readonly description: "Optional list of exact memory IDs to fetch (e.g. ['mem-abc12345']).";
-            };
-            readonly query: {
-                readonly type: "string";
-                readonly description: "Optional keyword to filter entries (matches id, title, content, and tags).";
+                readonly description: "Use IDs from the index, preferably global:mem-XXXXXXXX or project:mem-XXXXXXXX. Mix both stores in one list. Bare IDs must be unambiguous.";
             };
             readonly scope: {
                 readonly type: "string";
                 readonly enum: readonly ["global", "project"];
-                readonly description: "Optional store filter: 'global' or 'project'. Omit to search both.";
+                readonly description: "Optionally restrict the entire list to one store.";
             };
             readonly cwd: {
                 readonly type: "string";
@@ -29,7 +27,7 @@ export declare const MEMORY_READ_TOOL: {
             };
             readonly include_retired: {
                 readonly type: "boolean";
-                readonly description: "Also include retired memories with their retirement reason. Default false.";
+                readonly description: "Only for explicit history checks, also return retired entries for the requested IDs.";
             };
         };
         readonly additionalProperties: false;

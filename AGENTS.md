@@ -29,7 +29,7 @@ src/
   index.ts            Plugin entry point — default export { id, server, setup }
   plugin.ts           server (V1) + setup (V2) hooks, config resolution, wiring
   tools.ts            Six memory tools (the LLM calls these; propose-only)
-  readMemory.ts       Shared read-only memory query/formatting used by tools and MCP
+  readMemory.ts       Shared exact memory selection and formatting for tools and MCP
   hook.ts             Antigravity SessionStart hook CLI (`opencode-memory-hook`)
   mcp.ts              Antigravity read-only Stdio MCP server (`opencode-memory-mcp`)
   setup.ts            `opencode-memory-setup antigravity`: writes absolute-path hook/MCP entries into ~/.gemini/config (bare command names fail under GUI-launched Antigravity)
@@ -75,7 +75,7 @@ Frontmatter fields (see `types.ts` `Memory`):
 - `related_pr` — optional link to a motivating code change (provenance only)
 - `intent` — staging-only directive for the bot: `propose` (default) or `retire`
 
-Only `memory/active/` in each store is ever injected into context; `retired/` and staging are never read by the runtime.
+Only entries in `memory/active/` are indexed. Explicit maintenance requests for selected IDs can inspect other states as described below.
 
 ## The Tools
 
@@ -91,7 +91,7 @@ Does not edit the active memory. Finds the entry in whichever store holds it, th
 Does not edit the active memory. Proposes a retirement: a staging file with `intent: retire` naming the target `id` and a `retired_reason`, in the store that holds the target.
 
 ### `memory_read`
-Returns full bodies of active memories from both stores (filterable by keyword) plus the author's own staged proposals (marked "pending — not yet merged"). Retired memories only when `include_retired` is true. Output is grouped by store, so the origin of every entry is explicit.
+Both hosts use the [exact selection contract](docs/reference.md). Select titles by their direct bearing on the current request and read the selected bodies together before deciding which apply. Keep the shared read policy in one place. No keyword or unfiltered reads.
 
 ### `memory_review`
 Read-only overview per store: active memories (id + title), pending proposals, aging entries, audit status, and retired (on request). Never edits anything.
@@ -116,7 +116,7 @@ It is idempotent by recovery, not by skipping: a branch already on the remote me
 The `experimental.chat.system.transform` (V1) / `context` (V2) hook runs before every request. It builds one index per available store and injects:
 
 - an introduction naming both stores and the default ("global unless this repository is what makes it true");
-- the complete writing policy (see `prompt.ts`), including the store-choice rule, granularity/title-coherence rules and few-shot examples — placed before the indexes so the static prefix stays prompt-cacheable;
+- the shared reading policy, then the complete writing policy (see `prompt.ts`), including the store-choice rule, granularity/title-coherence rules and few-shot examples — placed before the indexes so the static prefix stays prompt-cacheable;
 - the global index, then the project index — one `[mem-XXXX] Title` line per active memory (titles and IDs only, never bodies) — sharing `maxSummaryChars`, with the project section's `1 - globalIndexShare` reserved and per-section truncation notices;
 - a one-line, path-free notice when a store is unusable (concrete paths appear only in tool output), followed by any dynamic notices at the end.
 
@@ -218,7 +218,8 @@ When adding or modifying prompts, tool descriptions, or LLM calls in this repo, 
 ```bash
 npm run typecheck   # type-check only, no emit
 npm run build       # compile to dist/
-npm test            # compile + run unit tests (Node built-in runner)
+npm run test:unit   # fast checks without OpenCode
+npm test            # full suite and unified report, see eval/offline/README.md
 ```
 
 Tests live next to modules as `*.test.ts`. `dist/` is committed for local plugin loading.

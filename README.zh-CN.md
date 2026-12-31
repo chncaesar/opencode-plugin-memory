@@ -51,8 +51,11 @@ opencode plugin add @chncaesar/opencode-plugin-memory@latest
 npm install
 npm run typecheck   # 只做类型检查，不产出文件
 npm run build       # 编译到 dist/
-npm test            # 编译并运行单元测试（Node 内置测试运行器）
+npm run test:unit   # 快速测试，无需安装 OpenCode
+npm test            # 全部测试，需要本机可运行 OpenCode 2.x
 ```
+
+统一报告和运行环境见[离线测试说明](eval/offline/README.md)。
 
 欢迎通过 GitHub issue 和 pull request 参与。提交 PR 前先跑 `npm test`。
 

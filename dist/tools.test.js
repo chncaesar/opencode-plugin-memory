@@ -7,7 +7,7 @@ import { createMemoryTools, mapRetireReason } from "./tools.js";
 import { MEMORY_WRITE_POLICY } from "./prompt.js";
 import { runAudit } from "./audit.js";
 import { recordPublishFailure } from "./publishState.js";
-import { activeDir, listActiveMemories, listStagedProposals, writeMemoryFile } from "./storage.js";
+import { activeDir, retiredDir, listActiveMemories, listStagedProposals, writeMemoryFile } from "./storage.js";
 import { DEFAULT_CONFIG } from "./types.js";
 const lines = [];
 const logger = {
@@ -183,27 +183,92 @@ describe("memory_delete", () => {
     });
 });
 describe("memory_read", () => {
-    it("shows active bodies, pending proposals, and retired only on request", async () => {
+    it("rejects broad and malformed requests before touching a store", async () => {
+        let calls = 0;
+        const t = createMemoryTools(PROJECT_ONLY, logger, async () => { calls++; throw new Error("unexpected resolution"); });
+        const ids = ["mem-aaaa0001"];
+        for (const input of [
+            {}, { scope: "project" }, { query: "alpha" }, { query: "", ids }, { bogus: true, ids },
+            { ids: [] }, { ids: "mem-aaaa0001" }, { ids: [...ids, "   "] }, { ids: [1] },
+            { ids: [...ids, "mem-*"] }, { ids: ["../mem-aaaa0001"] }, { ids: ["mem-a"] },
+            { ids: ["project:mem-aaaa0001"], scope: "global" }, { ids, include_retired: "true" },
+            { include_pending: true }, { include_retired: true },
+        ]) {
+            const out = await run(t.memory_read, input, "/unused");
+            assert.doesNotMatch(out.output, /### \[/);
+            assert.ok(out.output.length);
+        }
+        assert.equal(calls, 0);
+        assert.ok(!("query" in t.memory_read.args));
+    });
+    it("requires explicit IDs and explicit maintenance flags to view pending and historical records", async () => {
         await withDir(async (dir) => {
             await seed(dir, activeMemory("mem-aaaa0001", "Active one", "active body"));
             await run(tools.memory_propose, { title: "Pending", content: "pending body" }, dir);
+            const pending = (await listStagedProposals(dir))[0];
             await run(tools.memory_delete, { id: "mem-aaaa0001" }, dir);
-            const out = await run(tools.memory_read, {}, dir);
-            assert.match(out.output, /Active one/);
-            assert.match(out.output, /active body/);
-            assert.match(out.output, /Pending/);
-            assert.match(out.output, /not yet merged/);
-            // retired only with include_retired (nothing is retired yet here)
-            const withRetired = await run(tools.memory_read, { include_retired: true }, dir);
-            assert.match(withRetired.output, /Retired memories/);
+            await writeMemoryFile(retiredDir(dir), activeMemory("mem-arch0001", "History", "old body"));
+            const ids = ["mem-aaaa0001", pending.id, "mem-arch0001"];
+            const ordinary = await run(tools.memory_read, { ids }, dir);
+            assert.match(ordinary.output, /active body/);
+            assert.doesNotMatch(ordinary.output, /Pending|old body|pending body/);
+            const review = await run(tools.memory_read, { ids: [pending.id], include_pending: true }, dir);
+            assert.match(review.output, /not yet merged/);
+            assert.match(review.output, /pending body/);
+            assert.doesNotMatch(review.output, /active body|old body/);
+            const retired = await run(tools.memory_read, { ids: ["mem-arch0001"], include_retired: true }, dir);
+            assert.match(retired.output, /Retired memories/);
+            assert.match(retired.output, /old body/);
+            assert.doesNotMatch(retired.output, /pending body/);
         });
     });
-    it("filters by query", async () => {
+    it("deduplicates by scope, preserves case, and returns exactly four selected bodies", async () => {
         await withDir(async (dir) => {
-            await seed(dir, activeMemory("mem-aaaa0001", "Alpha", "a"), activeMemory("mem-bbbb0002", "Beta", "b"));
-            const out = await run(tools.memory_read, { query: "alpha" }, dir);
-            assert.match(out.output, /Alpha/);
-            assert.doesNotMatch(out.output, /Beta/);
+            const ids = ["mem-AbCd_001", "mem-bbbb0002", "mem-cccc0003", "mem-dddd0004"];
+            await seed(dir, ...ids.map((id, n) => activeMemory(id, "Rule " + n, "body " + n)), activeMemory("mem-link0001", "Related", "See mem-AbCd_001"));
+            const r = await run(tools.memory_read, {
+                ids: [...ids, "  project:mem-AbCd_001  ", "mem-nope0000", "mem-AbCd_001"],
+            }, dir);
+            assert.match(r.output, /Active memories \(4\)/);
+            assert.equal(r.output.match(/\[End project:/g)?.length, 4);
+            for (const id of ids)
+                assert.ok(r.output.includes("[End project:" + id + "]"));
+            assert.doesNotMatch(r.output, /Related|See mem-/);
+            assert.match(r.output, /mem-nope0000/);
+            const lower = await run(tools.memory_read, { ids: ["mem-abcd_001"] }, dir);
+            assert.doesNotMatch(lower.output, /body 0/);
+            assert.match(lower.output, /未找到记忆/);
+        });
+    });
+    it("uses local stores, preserves readable siblings on per-entry failure, and hides system errors", async () => {
+        await withDir(async (dir) => {
+            await seed(dir, activeMemory("mem-good0001", "Good", "available body"));
+            await fs.mkdir(path.join(activeDir(dir), "mem-bad00001.md"));
+            let local;
+            const t = createMemoryTools(PROJECT_ONLY, logger, async (root, options) => {
+                local = options?.localOnly;
+                return { project: { scope: "project", root }, globalProblem: "disabled", globalPath: "", defaultScope: "project" };
+            });
+            const args = { ids: ["project:mem-good0001", "project:mem-bad00001"] };
+            const out = await run(t.memory_read, args, dir);
+            assert.equal(local, true);
+            assert.match(out.output, /available body/);
+            assert.match(out.output, /无法读取记忆 project:mem-bad00001/);
+            assert.ok(!out.output.includes(dir));
+            const failed = createMemoryTools(PROJECT_ONLY, logger, async () => { throw new Error(dir); });
+            const r = await run(failed.memory_read, args, dir);
+            assert.match(r.output, /无法读取/);
+            assert.ok(!r.output.includes(dir));
+        });
+    });
+    it("never follows a symlink or returns a different ID stored under the requested file name", async () => {
+        await withDir(async (dir) => {
+            await seed(dir, activeMemory("mem-secret01", "Different ID", "hidden content"));
+            const file = (id) => path.join(activeDir(dir), id + ".md");
+            await fs.copyFile(file("mem-secret01"), file("mem-aaaa0001"));
+            await fs.symlink(file("mem-secret01"), file("mem-aaaa0002"));
+            const r = await run(tools.memory_read, { ids: ["mem-aaaa0001", "mem-aaaa0002"] }, dir);
+            assert.doesNotMatch(r.output, /hidden content|Different ID/);
         });
     });
 });
@@ -359,13 +424,31 @@ describe("scope routing", () => {
             });
         });
     });
+    it("disambiguates identical IDs and does not cross-join two stores in a mixed batch", async () => {
+        await withDir(async (project) => withDir(async (global) => {
+            for (const [dir, label] of [[project, "project"], [global, "global"]]) {
+                await seed(dir, activeMemory("mem-same0001", "First", label + " first"), activeMemory("mem-same0002", "Second", label + " second"));
+            }
+            const t = globalTools(global);
+            const ambiguous = await run(t.memory_read, { ids: ["mem-same0001"] }, project);
+            assert.doesNotMatch(ambiguous.output, / first/);
+            assert.match(ambiguous.output, /指定来源/);
+            const mixed = await run(t.memory_read, { ids: ["global:mem-same0001", "project:mem-same0002"] }, project);
+            assert.match(mixed.output, /global first/);
+            assert.match(mixed.output, /project second/);
+            assert.doesNotMatch(mixed.output, /project first|global second/);
+            const both = await run(t.memory_read, { ids: ["global:mem-same0001", "project:mem-same0001"] }, project);
+            assert.match(both.output, /global first/);
+            assert.match(both.output, /project first/);
+        }));
+    });
     it("shows both stores in memory_read and names where each entry lives", async () => {
         await withDir(async (projectDir) => {
             await withDir(async (globalDir) => {
                 await seed(projectDir, activeMemory("mem-pppp0001", "Project fact", "p"));
                 await seed(globalDir, activeMemory("mem-gggg0001", "Global fact", "g"));
                 const t = globalTools(globalDir);
-                const out = await run(t.memory_read, {}, projectDir);
+                const out = await run(t.memory_read, { ids: ["project:mem-pppp0001", "global:mem-gggg0001"] }, projectDir);
                 assert.match(out.output, /## Global store/);
                 assert.match(out.output, /Global fact/);
                 assert.match(out.output, /## Project store/);

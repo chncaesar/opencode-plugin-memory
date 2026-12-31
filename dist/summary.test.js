@@ -69,6 +69,24 @@ function listing(scope, letters) {
 }
 describe("prompt prefix after activation", () => {
     for (const render of [buildSystemPrompt, buildReadOnlySystemPrompt]) {
+        it(`${render.name} limits selection to concrete parts of the current request`, () => {
+            const out = render({ project: listing("project", "abc") }, 10000, 0.7);
+            assert.match(out, /current request, using prior turns to resolve references and corrections/);
+            assert.match(out, /Select a title only if .* directly informs/);
+            assert.match(out, /Select all such titles by meaning/);
+            assert.match(out, /A shared topic, project or word alone is insufficient/);
+            assert.match(out, /If none qualify, skip memory_read/);
+            assert.doesNotMatch(out, /When in doubt, include it|every memory that might be relevant/i);
+        });
+        it(`${render.name} requires relevant bodies even for conclusive titles, with no unfiltered fallback`, () => {
+            const out = render({ project: listing("project", "abcdefghijklmnop") }, 120, 0.7);
+            assert.match(out, /even if the title seems complete/);
+            assert.match(out, /memory_read once/);
+            assert.match(out, /current version are confirmed/);
+            assert.ok(out.indexOf("memory_read once") < out.indexOf(GLOBAL_HEADING));
+            assert.match(out, /index incomplete/);
+            assert.doesNotMatch(out, /full list|by keyword|`query`/);
+        });
         for (const scope of ["global", "project"]) {
             it(`${render.name} preserves ${scope} lines for beginning, middle and end IDs`, (t) => {
                 const initial = { global: listing("global", "bd"), project: listing("project", "bd") };
@@ -226,7 +244,7 @@ describe("index budget", () => {
                 const projectPart = section(block, PROJECT_HEADING);
                 for (let i = 0; i < 3; i++)
                     assert.ok(projectPart.includes(`project ${i}`), `project ${i} was crowded out`);
-                assert.match(section(block, GLOBAL_HEADING, PROJECT_HEADING), /showing \d+ — use memory_read/);
+                assert.match(section(block, GLOBAL_HEADING, PROJECT_HEADING), /showing \d+ — index incomplete/);
             });
         });
     });
@@ -256,7 +274,7 @@ describe("index budget", () => {
         // The project store is guaranteed 30% of 1000 characters, which is a few
         // entries here — never zero.
         assert.ok(projectShown >= 2, `project index showed only ${projectShown} lines`);
-        assert.match(section(out, GLOBAL_HEADING, PROJECT_HEADING), /showing \d+ — use memory_read/);
+        assert.match(section(out, GLOBAL_HEADING, PROJECT_HEADING), /showing \d+ — index incomplete/);
     });
 });
 describe("buildSystemPrompt", () => {

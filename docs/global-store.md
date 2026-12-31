@@ -15,4 +15,4 @@ If the folder is missing, nothing breaks: the plugin says so in the prompt and w
 
 Proposals default to the global store once that clone exists. Use `scope: "project"` when the rule would be wrong, or pointless, in a different repository — its architecture, module names, business definitions, or a convention its contributors must follow. Everything else (tool and API behaviour, infrastructure, personal preferences, review rules) is global.
 
-The two indexes share one character budget. The global store may use up to `globalIndexShare` of it, while the project store keeps at least the remainder reserved; budget one side does not need is available to the other. A truncated section says so and points at `memory_read`.
+The two indexes share one character budget. The global store may use up to `globalIndexShare` of it, while the project store keeps at least the remainder reserved; budget one side does not need is available to the other. A truncated section reports how many titles are visible. See [reading selected memories]({% link reference.md %}) for options when titles are missing.

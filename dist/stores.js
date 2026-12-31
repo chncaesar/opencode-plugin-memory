@@ -3,6 +3,8 @@ import os from "os";
 import path from "path";
 import { assertAccessBoundary, pendingRefreshForAccess, refreshGlobalStore, resolveProjectStore, StoreAccessError, withProjectStoreAccess, } from "./projectStore.js";
 export { StoreAccessError };
+/** Interactive prompts and exact reads share a short lease wait during background refresh. */
+export const INTERACTIVE_LOCK_WAIT_MS = 200;
 /** OpenCode's interactive startup and tools must not wait for history indexing. */
 export const DEFER_ORDER = { project: { deferOrder: true }, global: { deferOrder: true } };
 /** Expand a leading `~` (or `~/`); anything else is returned unchanged. */

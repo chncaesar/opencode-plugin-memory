@@ -12,10 +12,10 @@
 import { readFileSync, realpathSync } from "fs"
 import { createInterface } from "readline"
 import { fileURLToPath } from "url"
-import { readMemories } from "./readMemory.js"
+import { HISTORY_DESCRIPTION, IDS_DESCRIPTION, READ_DESCRIPTION, SCOPE_DESCRIPTION, readMemories } from "./readMemory.js"
 import { resolveStandaloneConfig } from "./standaloneConfig.js"
 import { resolveGlobalOnlyStore, resolveStores, type StoreSet } from "./stores.js"
-import type { PluginConfig, Scope } from "./types.js"
+import type { PluginConfig } from "./types.js"
 
 const SERVER_NAME = "opencode-memory"
 const DEFAULT_PROTOCOL_VERSION = "2024-11-05"
@@ -38,26 +38,21 @@ const SERVER_VERSION = loadServerVersion()
 
 export const MEMORY_READ_TOOL = {
   name: "memory_read",
-  description:
-    "Read PR-approved active memories from the global and/or project memory stores (read-only). " +
-    "Pass `ids` to fetch specific entries from the SessionStart index, `query` to search by keyword, " +
-    "or omit both to list active memories. Pass `cwd` (the current workspace path) to read project memories.",
+  description: READ_DESCRIPTION + " Read-only. Include cwd for project entries.",
   inputSchema: {
     type: "object",
+    required: ["ids"],
     properties: {
       ids: {
         type: "array",
+        minItems: 1,
         items: { type: "string" },
-        description: "Optional list of exact memory IDs to fetch (e.g. ['mem-abc12345']).",
-      },
-      query: {
-        type: "string",
-        description: "Optional keyword to filter entries (matches id, title, content, and tags).",
+        description: IDS_DESCRIPTION,
       },
       scope: {
         type: "string",
         enum: ["global", "project"],
-        description: "Optional store filter: 'global' or 'project'. Omit to search both.",
+        description: SCOPE_DESCRIPTION,
       },
       cwd: {
         type: "string",
@@ -67,7 +62,7 @@ export const MEMORY_READ_TOOL = {
       },
       include_retired: {
         type: "boolean",
-        description: "Also include retired memories with their retirement reason. Default false.",
+        description: HISTORY_DESCRIPTION,
       },
     },
     additionalProperties: false,
@@ -123,82 +118,22 @@ async function executeMemoryRead(
   deps: McpDeps,
 ): Promise<{ content: Array<{ type: "text"; text: string }>; isError?: boolean }> {
   if (rawArgs !== undefined && (typeof rawArgs !== "object" || rawArgs === null || Array.isArray(rawArgs))) {
-    return toolTextResult("Invalid arguments: expected an object.", true)
+    return toolTextResult("读取请求无效，请从目录选择完整的记忆编号。", true)
   }
-  const args = (rawArgs ?? {}) as Record<string, unknown>
-
-  const query = typeof args["query"] === "string" ? args["query"] : undefined
-  if (args["query"] !== undefined && typeof args["query"] !== "string") {
-    return toolTextResult("Invalid argument 'query': expected a string.", true)
+  const { cwd: workspace, ...selection } = (rawArgs ?? {}) as Record<string, unknown>
+  if (workspace !== undefined && typeof workspace !== "string") {
+    return toolTextResult("工作目录无效，请选择当前项目。", true)
   }
-
-  let ids: string[] | undefined
-  if (args["ids"] !== undefined) {
-    if (!Array.isArray(args["ids"]) || !args["ids"].every((v) => typeof v === "string")) {
-      return toolTextResult("Invalid argument 'ids': expected an array of strings.", true)
-    }
-    ids = args["ids"].map((v) => v.trim()).filter(Boolean)
-    if (ids.length === 0) {
-      return toolTextResult("Invalid argument 'ids': must contain at least one non-empty memory ID.", true)
-    }
-  }
-
-  let scope: Scope | undefined
-  if (args["scope"] !== undefined) {
-    if (args["scope"] !== "global" && args["scope"] !== "project") {
-      return toolTextResult("Invalid argument 'scope': must be 'global' or 'project'.", true)
-    }
-    scope = args["scope"]
-  }
-
-  let cwd: string | undefined
-  if (args["cwd"] !== undefined) {
-    if (typeof args["cwd"] !== "string") {
-      return toolTextResult("Invalid argument 'cwd': expected a string path.", true)
-    }
-    const trimmed = args["cwd"].trim()
-    if (trimmed.length > 0) cwd = trimmed
-  }
-
-  if (args["include_retired"] !== undefined && typeof args["include_retired"] !== "boolean") {
-    return toolTextResult("Invalid argument 'include_retired': expected a boolean.", true)
-  }
-  const includeRetired = args["include_retired"] === true
-
-  if (scope === "project" && !cwd) {
-    return toolTextResult("Parameter 'cwd' (workspace/repository path) is required when scope is 'project'.", true)
-  }
-
+  const cwd = workspace?.trim() || undefined
   const config = deps.config ?? resolveStandaloneConfig()
-  const resolveLocal =
-    deps.resolveStoresLocal ??
-    (async (dir: string | undefined, cfg: PluginConfig): Promise<StoreSet> =>
-      dir
-        ? resolveStores(dir, cfg, { localOnly: true })
-        : resolveGlobalOnlyStore(cfg, { localOnly: true }))
-
-  try {
-    const stores = await resolveLocal(cwd, config)
-    const effectiveScope: Scope | undefined = scope ?? (cwd ? undefined : "global")
-    const result = await readMemories(stores, {
-      ...(query !== undefined ? { query } : {}),
-      ...(ids !== undefined ? { ids } : {}),
-      ...(effectiveScope !== undefined ? { scope: effectiveScope } : {}),
-      ...(deps.lockWaitMs !== undefined ? { lockWaitMs: deps.lockWaitMs } : {}),
-      includeRetired,
-      includeStaged: false,
-      readOnly: true,
-    })
-
-    let output = result.output
-    if (!cwd && !scope) {
-      output += "\n\n(Searched global store only; pass `cwd` to also search a repository's project store.)"
-    }
-    return toolTextResult(output, result.isError === true)
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err)
-    return toolTextResult(`Failed to read memories: ${detail}`, true)
-  }
+  const resolveLocal = deps.resolveStoresLocal ?? ((dir, cfg) =>
+    dir ? resolveStores(dir, cfg, { localOnly: true }) : resolveGlobalOnlyStore(cfg, { localOnly: true }))
+  const result = await readMemories(() => resolveLocal(cwd, config), selection, {
+    globalOnly: !cwd,
+    readOnly: true,
+    ...(deps.lockWaitMs !== undefined ? { lockWaitMs: deps.lockWaitMs } : {}),
+  })
+  return toolTextResult(result.output, result.isError === true)
 }
 
 /**

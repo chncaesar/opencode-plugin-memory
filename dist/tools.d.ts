@@ -13,7 +13,9 @@ type MemoryToolSet = {
 /** Map a free-text retirement reason onto the fixed vocabulary (default `stale`). */
 export declare function mapRetireReason(reason?: string): RetiredReason;
 /** How the tools resolve the stores for a session directory. Injectable for tests. */
-export type StoreResolver = (directory: string) => Promise<StoreSet>;
+export type StoreResolver = (directory: string, options?: {
+    localOnly: true;
+}) => Promise<StoreSet>;
 /**
  * Create the six memory tools bound to the given plugin config and logger.
  * Each write tool only ever PROPOSES: it writes a file into the chosen store's

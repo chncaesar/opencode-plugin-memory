@@ -4,7 +4,7 @@ import { detectSecrets } from "./secret.js";
 import { processStagingOnce } from "./bot.js";
 import { describeAuditStatus } from "./audit.js";
 import { describePublishStatus } from "./publishState.js";
-import { readMemories } from "./readMemory.js";
+import { HISTORY_DESCRIPTION, IDS_DESCRIPTION, READ_DESCRIPTION, SCOPE_DESCRIPTION, readMemories } from "./readMemory.js";
 import { availableStores, DEFER_ORDER, globalProblemToolMessage, projectProblemToolMessage, resolveStores, StoreAccessError, usableProjectStore, withStoreAccess, } from "./stores.js";
 // Use the zod instance bundled with @opencode-ai/plugin to avoid version conflicts
 const z = tool.schema;
@@ -112,7 +112,7 @@ Follow the memory-writing policy in the system prompt (when to save vs skip, one
 
 Store: use the \`scope\` argument. global (default) is injected in every repository; project is shared only with whoever has this repository. Most knowledge is global.
 
-Proposed memories are NOT yet active. Do not propose a duplicate — first check the index and, when unsure, use memory_read.
+Proposed memories are NOT yet active. Do not propose a duplicate — select related titles in the index and read their full bodies by ID first.
 
 To REPLACE an existing active memory, pass its ID in supersedes; the replacement retires the old one in the same PR (do not add and delete separately). The id must live in the same store as the proposal.`;
 /**
@@ -122,7 +122,7 @@ To REPLACE an existing active memory, pass its ID in supersedes; the replacement
  * any tool. An unavailable project store is never used as a write or read
  * target; project-scoped calls return an actionable message instead.
  */
-export function createMemoryTools(config, logger, resolve = (directory) => resolveStores(directory, config, DEFER_ORDER)) {
+export function createMemoryTools(config, logger, resolve = (directory, opts) => resolveStores(directory, config, { ...DEFER_ORDER, ...opts })) {
     // ── memory_propose ────────────────────────────────────────────────────────
     const memory_propose = tool({
         description: PROPOSE_DESCRIPTION,
@@ -182,7 +182,7 @@ export function createMemoryTools(config, logger, resolve = (directory) => resol
                                 : "";
                             return {
                                 title: "Memory not proposed",
-                                output: `Cannot supersede ${unknown.join(", ")}: not an active memory in an available store. Use memory_read to list active memory IDs.${projectNote}`,
+                                output: `Cannot supersede ${unknown.join(", ")}: not an active memory in an available store. Check the active index or memory_review for IDs.${projectNote}`,
                             };
                         }
                     }
@@ -253,7 +253,7 @@ Use this when:
 - You want to add more detail to an existing entry
 
 You can update the title, content, or tags, or any combination. Fields you omit are copied from the existing memory.
-If you are unsure of the exact ID, call memory_read first to find it.`,
+Select the exact ID from the active index or memory_review. Check the body with memory_read before proposing a change.`,
         args: {
             id: ID_SCHEMA.describe("The memory ID to update, e.g. mem-abc12345"),
             title: z.string().max(120).optional().describe("New title (leave empty to keep existing). Must fully represent the content — see memory_propose for granularity rules."),
@@ -272,7 +272,7 @@ If you are unsure of the exact ID, call memory_read first to find it.`,
                         }
                         return {
                             title: "Memory not found",
-                            output: `No active memory with ID ${id}. Use memory_read to list all active memories.`,
+                            output: `No active memory with ID ${id}. Check the active index or memory_review for IDs.`,
                         };
                     }
                     const { store, memory: target } = found;
@@ -327,7 +327,7 @@ Use this when:
 - A memory is a leftover test or placeholder
 
 Give a short reason; it is mapped to a fixed vocabulary (wrong, stale, useless, superseded, duplicate, implemented; default stale). "implemented" means the artifact now states the rule — use it when a rule lands, not when it merely goes quiet.
-If you are unsure of the exact ID, call memory_read first to find it.`,
+Select the exact ID from the active index or memory_review. Check the body with memory_read before proposing a change.`,
         args: {
             id: ID_SCHEMA.describe("The memory ID to retire, e.g. mem-abc12345"),
             reason: z.string().optional().describe("Short reason for retiring (mapped to a fixed vocabulary)"),
@@ -344,7 +344,7 @@ If you are unsure of the exact ID, call memory_read first to find it.`,
                         }
                         return {
                             title: "Memory not found",
-                            output: `No active memory with ID ${id}. Use memory_read to list all active memories.`,
+                            output: `No active memory with ID ${id}. Check the active index or memory_review for IDs.`,
                         };
                     }
                     const { store, memory: target } = found;
@@ -379,33 +379,16 @@ If you are unsure of the exact ID, call memory_read first to find it.`,
     });
     // ── memory_read ───────────────────────────────────────────────────────────
     const memory_read = tool({
-        description: `Read memory entries from both stores (global and project), optionally filtered by a keyword.
-
-Use this when:
-- You need the full content of a specific memory (the index only shows titles)
-- You want to find the ID of a memory before updating or retiring it
-- You want to verify what is currently stored
-
-Returns full bodies of active memories from both stores, plus your own staged proposals (marked "pending — not yet merged"), so you do not propose a duplicate. Retired memories are listed only when include_retired is true.`,
+        description: READ_DESCRIPTION,
         args: {
-            query: z
-                .string()
-                .optional()
-                .describe("Optional keyword to filter entries (matches id, title, content, and tags)"),
-            include_retired: z
-                .boolean()
-                .optional()
-                .describe("Also list retired memories with their retirement reason. Default false."),
+            ids: z.array(z.string()).min(1).describe(IDS_DESCRIPTION),
+            scope: z.enum(["global", "project"]).optional().describe(SCOPE_DESCRIPTION),
+            include_retired: z.boolean().optional().describe(HISTORY_DESCRIPTION),
+            include_pending: z.boolean().optional().describe("Only for explicit inspection of selected local pending proposals."),
         },
-        async execute({ query, include_retired }, context) {
-            const stores = await resolve(context.directory);
-            const res = await readMemories(stores, {
-                ...(query !== undefined ? { query } : {}),
-                ...(include_retired !== undefined ? { includeRetired: include_retired } : {}),
-                includeStaged: true,
-                readOnly: false,
-            });
-            return { title: res.title, output: res.output };
+        async execute(args, context) {
+            const result = await readMemories(() => resolve(context.directory, { localOnly: true }), args);
+            return { title: result.title, output: result.output };
         },
     });
     // ── memory_review ─────────────────────────────────────────────────────────

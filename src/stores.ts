@@ -18,6 +18,9 @@ import {
 
 export { StoreAccessError, type StoreAccessOptions }
 
+/** Interactive prompts and exact reads share a short lease wait during background refresh. */
+export const INTERACTIVE_LOCK_WAIT_MS = 200
+
 /** OpenCode's interactive startup and tools must not wait for history indexing. */
 export const DEFER_ORDER = { project: { deferOrder: true }, global: { deferOrder: true } } as const
 

@@ -3,7 +3,7 @@ import { DEFAULT_CONFIG, type AuditProvider, type PluginConfig, type ReasoningEf
 import { createMemoryTools } from "./tools.js"
 import { buildSystemPrompt, loadPromptBlock } from "./summary.js"
 import { listStagedProposals } from "./storage.js"
-import { availableStores, DEFER_ORDER, resolveStores, withStoreAccess, type Store } from "./stores.js"
+import { availableStores, DEFER_ORDER, INTERACTIVE_LOCK_WAIT_MS, resolveStores, withStoreAccess, type Store } from "./stores.js"
 import { createLogger, type Logger } from "./logging.js"
 import { hasLegacyMemorySource, migrateProjectMemory } from "./migrate.js"
 import {
@@ -155,12 +155,6 @@ export function resolveAuditCall(config: PluginConfig, hostCall: ModelCall, logg
   return serializeModelCall(call)
 }
 
-/**
- * Lease wait cap for per-turn system-prompt injection. A slow background
- * refresh must not stall the user's message for the full 10s tool lease.
- */
-const PROMPT_LOCK_WAIT_MS = 200
-
 /** In-flight background refreshes keyed by directory, preventing pile-ups across rapid turns. */
 const backgroundRefreshes = new Set<string>()
 
@@ -224,7 +218,7 @@ async function injectMemoryBlock(directory: string, config: PluginConfig, logger
       },
       {
         ...(legacyDeferred ? { legacyImportDeferred: true } : {}),
-        lockWaitMs: PROMPT_LOCK_WAIT_MS,
+        lockWaitMs: INTERACTIVE_LOCK_WAIT_MS,
       },
     )
     const storeNoticeGroups = await Promise.all(
@@ -526,7 +520,7 @@ export async function setup(ctx: V2Context): Promise<() => Promise<void>> {
         editor.add({
           name,
           description: def.description,
-          input: tool.schema.object(def.args),
+          input: name === "memory_read" ? tool.schema.object(def.args).strict() : tool.schema.object(def.args),
           options: { codemode: false },
           execute: async (args: unknown) => {
             const res = await def.execute(args as never, { directory } as never)

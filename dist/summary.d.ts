@@ -1,6 +1,7 @@
 import { type StoreReadProblem } from "./storage.js";
 import type { Memory, Scope } from "./types.js";
 import { type StoreSet } from "./stores.js";
+export declare const MEMORY_READ_POLICY: string;
 /** One store's contribution to the prompt, already read (or known unreadable). */
 export type ScopeListing = {
     scope: Scope;
@@ -37,7 +38,7 @@ export declare function buildIndexLines(memories: Memory[], activationOrder?: re
  * `1 - share` of it reserved, so a large global store cannot push project
  * entries out of the prompt entirely; budget the project store does not need
  * is available to the global store, and vice versa. A truncated section says so
- * and points at `memory_read`.
+ * without suggesting an unfiltered body read.
  */
 export declare function buildSystemPrompt(input: PromptInput, maxChars: number, share: number): string;
 /**

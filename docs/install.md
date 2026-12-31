@@ -54,6 +54,8 @@ The version matters. The bot locates a project's pending proposals through the s
 
 ## Upgrading
 
+Version 0.10.0 changes how custom instructions and scripts request memories. Follow the [migration instructions]({% link reference.md %}) before enabling updated scripts. Stored memories and pending proposals require no conversion.
+
 The plugin and the bot are two separate installations, and each is upgraded on its own. Do it in this order.
 
 **1. The plugin.** Check what is outdated, then update:

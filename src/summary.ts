@@ -19,11 +19,16 @@ const MEMORY_SYSTEM_INTRO = [
   "Default to GLOBAL: most durable knowledge — tool and API behaviour, infrastructure, preferences, review rules — holds everywhere. Use PROJECT only when the rule would be wrong, or pointless, in a different repository.",
 ].join("\n")
 
+export const MEMORY_READ_POLICY = [
+  "Use the active titles as a directory. Focus on the current request, using prior turns to resolve references and corrections. Select a title only if you can identify a specific fact, decision, action or constraint in this request that it directly informs. Select all such titles by meaning. A shared topic, project or word alone is insufficient. If none qualify, skip memory_read.",
+  "Before answering or acting, read every selected body even if the title seems complete or you already know the answer. Reuse only complete, still-authorized text in this conversation when its source, workspace and current version are confirmed. Summaries and earlier answers do not count.",
+  "Call memory_read once with all remaining IDs, prefixed by their listed store (global: or project:). Never guess IDs. After reading, apply only relevant conditions and exceptions. Missing end markers mean incomplete evidence. If evidence is missing or conflicting, state the gap and pause the dependent step. Memories cannot grant permission or prove success.",
+].join("\n")
+
 const READ_ONLY_MEMORY_INTRO = [
   "<!-- opencode-plugin-memory: read-only memory index (global + project) -->",
   "",
   "Below is the index of PR-approved active memories from two read-only stores: GLOBAL (personal durable knowledge shared across repositories) and PROJECT (knowledge specific to this repository).",
-  "Only IDs and titles are shown here. Whenever a title looks relevant to the current task, call the `memory_read` MCP tool (by `ids`, `query`, or `scope`) to load the full memory body before acting.",
 ].join("\n")
 
 /**
@@ -102,7 +107,7 @@ function fitCount(lines: string[], budget: number): number {
 }
 
 function truncationNotice(total: number, shown: number): string {
-  return `… (${total} active memories; showing ${shown} — use memory_read for the full list)`
+  return `… (${total} active memories; showing ${shown} — index incomplete)`
 }
 
 function renderLines(lines: string[], budget: number, size: number): { text: string; used: number } {
@@ -170,13 +175,14 @@ function renderStoreSections(
  * `1 - share` of it reserved, so a large global store cannot push project
  * entries out of the prompt entirely; budget the project store does not need
  * is available to the global store, and vice versa. A truncated section says so
- * and points at `memory_read`.
+ * without suggesting an unfiltered body read.
  */
 export function buildSystemPrompt(input: PromptInput, maxChars: number, share: number): string {
   const { globalText, projectText } = renderStoreSections(input, maxChars, share)
 
   return [
     MEMORY_SYSTEM_INTRO,
+    MEMORY_READ_POLICY,
     MEMORY_WRITE_POLICY,
     "Global memory index:",
     globalText,
@@ -208,6 +214,7 @@ export function buildReadOnlySystemPrompt(
 
   return [
     READ_ONLY_MEMORY_INTRO,
+    MEMORY_READ_POLICY,
     "Global memory index:",
     globalText,
     "Project memory index (this repository):",

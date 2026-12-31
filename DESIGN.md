@@ -62,8 +62,7 @@ Both indexes are injected on every request and share one character budget. The
 project store keeps at least the remainder of `globalIndexShare` reserved, so a
 large global store cannot push project entries out of the prompt entirely;
 budget one store does not need is available to the other. A truncated section
-says so and points at `memory_read`, because an entry that silently disappears
-from the index is never read at all.
+reports how many titles it contains. No automatic pagination is performed.
 
 ## Physical layout
 
@@ -141,8 +140,9 @@ never injected.
 - **Context injection.** Each session builds the index from `active/` (one line per
   memory) and injects it with the fixed writing policy. The model sees titles and IDs, not
   full bodies.
-- **On-demand read.** `memory_read <id or keyword>` opens `memory/active/mem-*.md`. Full
-  bodies are loaded only when requested.
+- **On-demand read.** The agent selects titles that directly inform the current request
+  and obtains the corresponding bodies in one request before deciding which apply.
+  Both hosts use the [exact selection contract](docs/reference.md).
 - **`memory_review`.** Read-only view over the active store: aging entries, audit-flagged
   entries, and open memory PRs listed as "pending decisions". It never edits anything.
 - **Managed project refresh.** The plugin-managed project checkout tracks the repository's

@@ -1,236 +1,161 @@
+import path from "node:path"
 import type { Memory, Scope } from "./types.js"
-import { listActiveMemories, listRetiredMemories, listStagedProposals } from "./storage.js"
-import {
-  availableStores,
-  globalProblemToolMessage,
-  projectProblemToolMessage,
-  StoreAccessError,
-  withStoreAccess,
-  type GlobalProblem,
-  type StoreSet,
-} from "./stores.js"
+import { activeDir, isMemoryId, readMemoryFileNoFollow, retiredDir, stagingDir } from "./storage.js"
+import { availableStores, INTERACTIVE_LOCK_WAIT_MS, StoreAccessError, withStoreAccess, type Store, type StoreSet } from "./stores.js"
 
-export type ReadMemoryOptions = {
-  /** Optional keyword to filter entries (matches id, title, content, and tags). */
-  query?: string
-  /** Optional list of exact memory IDs to retrieve. */
-  ids?: string[]
-  /** Optional store scope filter (`global` or `project`). Omit to read both. */
-  scope?: Scope
-  /** Also list retired memories with their retirement reason. Default false. */
-  includeRetired?: boolean
-  /** Also list staged proposals. Default true (false for read-only MCP). */
-  includeStaged?: boolean
-  /** Suppress OpenCode write-tool hints in empty-result and availability messages. Default false. */
+export const READ_DESCRIPTION = "Read one or more exact memory IDs in one call. Returns full entries grouped by store. Only active entries are current evidence."
+export const IDS_DESCRIPTION = "Use IDs from the index, preferably global:mem-XXXXXXXX or project:mem-XXXXXXXX. Mix both stores in one list. Bare IDs must be unambiguous."
+export const SCOPE_DESCRIPTION = "Optionally restrict the entire list to one store."
+export const HISTORY_DESCRIPTION = "Only for explicit history checks, also return retired entries for the requested IDs."
+
+type Selection = { id: string; scope: Scope | undefined }
+type Request = { selections: Selection[]; pending: boolean; retired: boolean }
+
+type ReadOptions = {
+  /** Standalone calls cannot request pending entries or infer a workspace. */
+  globalOnly?: boolean
   readOnly?: boolean
-  /** Optional lease wait cap in milliseconds (used by latency-sensitive callers and tests). */
   lockWaitMs?: number
 }
 
-export type ReadMemoryResult = {
-  title: string
-  output: string
-  isError?: boolean
+export type ReadMemoryResult = { title: string; output: string; isError?: boolean }
+
+function invalid(output: string): ReadMemoryResult {
+  return { title: "Memory read", output, isError: true }
 }
 
-function formatMemory(m: Memory): string[] {
-  const tags = m.tags && m.tags.length > 0 ? ` [${m.tags.join(", ")}]` : ""
-  const lines = [`### [${m.id}]${tags} ${m.title}`]
-  const meta = [m.approvedAt ? `approved ${m.approvedAt}` : ""].filter(Boolean)
-  if (meta.length) lines.push(meta.join(" | "))
-  lines.push(m.body, "")
-  return lines
+// The MCP server and direct tool calls also reach this boundary without Zod.
+// Validate the entire request before resolving any store. Never broaden a bad selection.
+function parseRequest(raw: unknown, opts: ReadOptions): Request | ReadMemoryResult {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return invalid("请从目录选择完整的记忆编号。")
+  const args = raw as Record<string, unknown>
+  const allowed = ["ids", "scope", "include_retired"]
+  if (!opts.readOnly) allowed.push("include_pending")
+  if (Object.keys(args).some(k => !allowed.includes(k))) return invalid("不支持此读取方式，请按目录中的完整编号读取。")
+  const { ids, scope, include_pending, include_retired } = args
+  if (!Array.isArray(ids) || ids.length === 0) return invalid("请选择至少一个完整的记忆编号。")
+  if (scope !== undefined && scope !== "global" && scope !== "project") return invalid("请选择全局或当前项目。")
+  if ([include_pending, include_retired].some(v => v !== undefined && typeof v !== "boolean")) {
+    return invalid("请明确是否查看历史或待批记录。")
+  }
+  const selections: Selection[] = []
+  for (const entry of ids) {
+    if (typeof entry !== "string") return invalid("记忆编号无效，请从目录重新选择。")
+    const text = entry.trim()
+    const source = text.startsWith("global:") ? "global" : text.startsWith("project:") ? "project" : undefined
+    const id = source ? text.slice(source.length + 1) : text
+    if (!isMemoryId(id)) return invalid("记忆编号不完整，请使用目录中的完整编号并保留大小写。")
+    if (scope && source && scope !== source) return invalid("记忆来源冲突，请核对目录中的来源。")
+    if (opts.globalOnly && (source ?? scope) === "project") return invalid("读取项目记忆需要当前工作目录（cwd）。")
+    selections.push({ id, scope: source ?? scope ?? (opts.globalOnly ? "global" : undefined) })
+  }
+  return { selections, retired: include_retired === true, pending: include_pending === true }
 }
 
-function readOnlyGlobalToolMessage(problem: GlobalProblem, globalPath: string): string {
-  switch (problem) {
-    case "disabled":
-      return "The global memory store is disabled by configuration."
-    case "missing":
-      return `The global memory store is not configured: nothing exists at ${globalPath}. Clone the private memory repository to that path (or set OPENCODE_MEMORY_GLOBAL_PATH).`
-    case "not-directory":
-      return `The global memory store is unusable: ${globalPath} is not a folder.`
-    case "unreadable":
-      return `The global memory store is unreadable: ${globalPath} could not be inspected. Check its permissions.`
+type Entries = { active?: Memory; pending?: Memory; retired?: Memory }
+
+async function readSelected(store: Store, ids: Set<string>, request: Request) {
+  const entries = new Map<string, Entries>()
+  const failed = new Set<string>()
+  // Never scan unrelated files or follow a substituted entry outside its store.
+  for (const id of ids) {
+    const found: Entries = {}
+    const load = async (dir: string, kind: keyof Entries) => {
+      const entry = await readMemoryFileNoFollow(path.join(dir, id + ".md"))
+      if (entry?.id === id) found[kind] = entry
+    }
+    try {
+      await load(activeDir(store.root), "active")
+      if (request.pending) await load(stagingDir(store.root), "pending")
+      if (request.retired) await load(retiredDir(store.root), "retired")
+      if (found.active || found.pending || found.retired) entries.set(id, found)
+    } catch {
+      failed.add(id)
+    }
   }
+  return { entries, failed }
 }
 
-function readOnlyProjectToolMessage(problem: NonNullable<StoreSet["projectProblem"]>, root: string): string {
-  switch (problem) {
-    case "unavailable":
-      return `The project memory store is not ready yet for this repository (${root}). It may still be initializing or refreshing in the background; try again in a moment.`
-    case "unproven":
-      return `The project memory store at ${root} could not be verified as this repository's and was not read.`
+function formatStore(scope: Scope, selected: Map<string, Entries>): string {
+  const lines = [scope === "global" ? "## Global store" : "## Project store"]
+  const groups = { active: "Active memories", pending: "Pending proposals — not yet merged", retired: "Retired memories" }
+  for (const state of ["active", "pending", "retired"] as const) {
+    const items = [...selected.values()].flatMap(entry => entry[state] ?? [])
+    if (!items.length) continue
+    lines.push("", `${groups[state]} (${items.length}):`, "")
+    for (const m of items) {
+      const tags = m.tags?.length ? ` [${m.tags.join(", ")}]` : ""
+      lines.push(`### [${m.id}]${tags} ${m.title}`)
+      if (state === "active" && m.approvedAt) lines.push(`approved ${m.approvedAt}`)
+      if (state === "pending") lines.push(`Pending ${m.intent ?? "propose"}`)
+      if (state === "retired" && m.retiredAt) lines.push(`retired ${m.retiredAt}`)
+      if (m.retiredReason) lines.push(`reason: ${m.retiredReason}`)
+      if (m.supersededBy) lines.push(`superseded by ${m.supersededBy}`)
+      if (state !== "pending" || m.intent !== "retire") lines.push(m.body)
+      lines.push(`[End ${scope}:${m.id}]`, "")
+    }
   }
+  return lines.join("\n")
 }
 
-/**
- * Shared `memory_read` implementation used by both OpenCode's tool and the
- * standalone Antigravity read-only MCP server.
- */
-export async function readMemories(stores: StoreSet, opts: ReadMemoryOptions = {}): Promise<ReadMemoryResult> {
-  const includeRetired = opts.includeRetired ?? false
-  const includeStaged = opts.includeStaged ?? true
-  const readOnly = opts.readOnly ?? false
-  const scopeFilter = opts.scope
-  const accessOpts = opts.lockWaitMs !== undefined ? { lockWaitMs: opts.lockWaitMs } : undefined
+/** Resolve only after validation. One short lease per selected store, in parallel. */
+export async function readMemories(
+  resolve: () => Promise<StoreSet>,
+  raw: unknown,
+  opts: ReadOptions = {},
+): Promise<ReadMemoryResult> {
+  const request = parseRequest(raw, opts)
+  if ("output" in request) return request
 
-  let idSet: Set<string> | null = null
-  if (opts.ids !== undefined) {
-    const cleaned = opts.ids.map((id) => id.trim()).filter(Boolean)
-    if (cleaned.length === 0) {
-      return {
-        title: "Memory read",
-        output: "Invalid argument 'ids': must contain at least one non-empty memory ID.",
-        isError: true,
-      }
+  let stores: StoreSet
+  try {
+    stores = await resolve()
+  } catch {
+    return invalid("暂时无法读取记忆，请检查当前项目和记忆库。")
+  }
+  const notes: string[] = []
+  const sources = availableStores(stores)
+  const scopes = ["global", "project"] as const
+  const access = { lockWaitMs: opts.lockWaitMs ?? INTERACTIVE_LOCK_WAIT_MS }
+  const results = await Promise.all(scopes.map(async scope => {
+    const ids = new Set(request.selections.filter(s => !s.scope || s.scope === scope).map(s => s.id))
+    if (!ids.size) return
+    const label = scope === "global" ? "Global" : "Project"
+    const store = sources.find(s => s.scope === scope)
+    if (!store) {
+      if (scope === "global" && stores.globalProblem === "disabled" && !request.selections.some(s => s.scope === scope)) return
+      return { note: `${label} store: unavailable. 当前无法读取该记忆库。` }
     }
-    idSet = new Set(cleaned)
-  }
-
-  const targets = availableStores(stores).filter((s) => !scopeFilter || s.scope === scopeFilter)
-  const q = opts.query?.trim().toLowerCase()
-
-  const matches = (m: Memory): boolean => {
-    if (idSet && !idSet.has(m.id)) return false
-    if (!q) return true
-    return (
-      m.id.toLowerCase().includes(q) ||
-      m.title.toLowerCase().includes(q) ||
-      m.body.toLowerCase().includes(q) ||
-      (m.tags ?? []).some((t) => t.toLowerCase().includes(q))
-    )
-  }
-
-  const sections: string[] = []
-  const availabilityNotes: string[] = []
-  const busyScopes: Scope[] = []
-  const foundIds = new Set<string>()
-  let totalActive = 0
-  let totalStaged = 0
-  let readableStores = 0
-
-  const perStore = await Promise.all(
-    targets.map(async (store) => {
-      const label = store.scope === "global" ? "Global" : "Project"
-      try {
-        const read = await withStoreAccess(
-          store,
-          async () => {
-            const [a, s, r] = await Promise.all([
-              listActiveMemories(store.root),
-              includeStaged ? listStagedProposals(store.root) : Promise.resolve([]),
-              includeRetired ? listRetiredMemories(store.root) : Promise.resolve([]),
-            ])
-            return { active: a.filter(matches), staged: s.filter(matches), retired: r.filter(matches) }
-          },
-          accessOpts,
-        )
-        return { ok: true as const, label, scope: store.scope, ...read }
-      } catch (err) {
-        if (err instanceof StoreAccessError) {
-          return { ok: false as const, label, scope: store.scope, errorMessage: err.message }
-        }
-        throw err
-      }
-    }),
-  )
-
-  for (const res of perStore) {
-    if (!res.ok) {
-      busyScopes.push(res.scope)
-      availabilityNotes.push(`${res.label} store: busy. ${res.errorMessage}`)
-      continue
+    try {
+      const result = await withStoreAccess(store, () => readSelected(store, ids, request), access)
+      return { scope, ...result, selected: new Map<string, Entries>() }
+    } catch (err) {
+      return { note: err instanceof StoreAccessError
+        ? `${label} store: busy. 记忆库正在刷新，请稍后重试。`
+        : `${label} store: unavailable. 读取失败，请检查记忆库。` }
     }
-    const { label, active, staged, retired } = res
-    readableStores++
-    for (const m of active) foundIds.add(m.id)
-    for (const m of staged) foundIds.add(m.id)
-    for (const m of retired) foundIds.add(m.id)
-    totalActive += active.length
-    totalStaged += staged.length
-
-    if (active.length === 0 && staged.length === 0 && retired.length === 0) continue
-
-    const lines: string[] = [`## ${label} store`, ""]
-    lines.push(`Active memories (${active.length}):`, "")
-    for (const m of active) lines.push(...formatMemory(m))
-
-    if (includeStaged) {
-      lines.push(`Pending proposals — not yet merged (${staged.length}):`, "")
-      for (const m of staged) {
-        const kind = m.intent === "retire" ? "retire" : "propose"
-        lines.push(`### [${m.id}] ${m.title} (${kind})`)
-        if (m.intent === "retire") {
-          lines.push(`Retirement proposal (reason: ${m.retiredReason ?? "stale"}) — no body.`)
-        } else if (m.body) {
-          lines.push(m.body)
-        }
-        lines.push("")
-      }
+  }))
+  const readable = results.filter(r => r !== undefined && "entries" in r)
+  for (const res of results) if (res?.note) notes.push(res.note)
+  const missing = new Set<string>()
+  for (const { scope, id } of request.selections) {
+    const candidates = readable.filter(r => !scope || r.scope === scope)
+    const hits = candidates.filter(r => r.entries.has(id))
+    if (candidates.some(r => r.failed.has(id))) {
+      missing.add(`无法读取记忆 ${scope ? scope + ":" : ""}${id}，请检查该条目。`)
+    } else if (!scope && notes.length && hits.length) {
+      missing.add(`无法核实编号 ${id} 的唯一来源，请指定记忆库。`)
+    } else if (hits.length > 1) {
+      missing.add(`编号 ${id} 在两个库中重复，请指定来源。`)
+    } else if (hits.length === 1) {
+      const hit = hits[0]!
+      hit.selected.set(id, hit.entries.get(id)!)
+    } else if (candidates.length && (scope || !notes.length)) {
+      missing.add(`未找到记忆：${scope ? scope + ":" : ""}${id}。`)
     }
-
-    if (includeRetired) {
-      lines.push(`Retired memories (${retired.length}):`, "")
-      for (const m of retired) {
-        const meta = [
-          m.retiredAt ? `retired ${m.retiredAt}` : "",
-          m.retiredReason ? `reason: ${m.retiredReason}` : "",
-          m.supersededBy ? `superseded by ${m.supersededBy}` : "",
-        ].filter(Boolean)
-        lines.push(`### [${m.id}] ${m.title}`)
-        if (meta.length) lines.push(meta.join(" | "))
-        lines.push(m.body, "")
-      }
-    }
-    sections.push(lines.join("\n"))
   }
-
-  if ((!scopeFilter || scopeFilter === "global") && !stores.global && stores.globalProblem !== "disabled") {
-    const problem = stores.globalProblem ?? "missing"
-    const globalMsg = readOnly
-      ? readOnlyGlobalToolMessage(problem, stores.globalPath)
-      : globalProblemToolMessage(problem, stores.globalPath)
-    availabilityNotes.push(`Global store: unavailable. ${globalMsg}`)
-  }
-  if ((!scopeFilter || scopeFilter === "project") && stores.projectProblem) {
-    const projectMsg = readOnly
-      ? readOnlyProjectToolMessage(stores.projectProblem, stores.project.root)
-      : projectProblemToolMessage(stores.projectProblem, stores.project.root)
-    availabilityNotes.push(`Project store: unavailable. ${projectMsg}`)
-  }
-
-  if (targets.length > 0 && readableStores === 0 && busyScopes.length > 0) {
-    const title =
-      busyScopes.length === 1
-        ? `${busyScopes[0] === "global" ? "Global" : "Project"} memory busy`
-        : "Memory stores busy"
-    return { title, output: availabilityNotes.join("\n\n"), isError: true }
-  }
-
-  const missingIds = idSet ? [...idSet].filter((id) => !foundIds.has(id)) : []
-
-  if (sections.length === 0) {
-    let msg: string
-    if (idSet && idSet.size > 0) {
-      msg = `No memories found for ID${missingIds.length === 1 ? "" : "s"}: ${missingIds.join(", ")}.`
-    } else if (q) {
-      msg = `No memories matching "${opts.query}" in the available stores.`
-    } else if (readOnly) {
-      msg = "No active memories in the available stores."
-    } else {
-      msg = "No active memories in the available stores. Use memory_propose to propose knowledge."
-    }
-    return { title: "Memory read", output: [msg, ...availabilityNotes].join("\n\n") }
-  }
-
-  const header: string[] = []
-  for (const note of availabilityNotes) header.push(note, "")
-  if (missingIds.length > 0) {
-    header.push(`Not found: ${missingIds.join(", ")}.`, "")
-  }
-  return {
-    title: `Memory read (${totalActive}${totalStaged ? ` + ${totalStaged} pending` : ""})`,
-    output: [...header, ...sections].join("\n\n"),
-  }
+  const sections = readable.filter(r => r.selected.size).map(r => formatStore(r.scope, r.selected))
+  const output = [...notes, ...missing, ...sections].join("\n\n")
+  if (!sections.length && notes.length) return invalid(output)
+  return { title: "Memory read", output }
 }

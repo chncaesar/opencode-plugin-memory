@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import fs from "fs/promises";
 import os from "os";
 import path from "path";
-import { execFile } from "child_process";
+import { execFile, spawnSync } from "child_process";
+import { fileURLToPath } from "node:url";
 import { promisify } from "util";
 import { handleMcpLine, handleMcpMessage } from "./mcp.js";
 import { resolveGlobalOnlyStore, resolveStores } from "./stores.js";
@@ -77,7 +78,58 @@ describe("MCP protocol lifecycle", () => {
     });
 });
 describe("MCP memory_read", () => {
-    it("reads by ID, filters by query, isolates multi-workspace cwd, and omits staged/write hints", async () => {
+    it("serves exactly the selected bodies over real stdio and refuses old unfiltered calls", async () => {
+        const root = await makeTempDir("agy-mcp-stdio-");
+        try {
+            const global = path.join(root, "global");
+            const project = path.join(root, "project");
+            await writeMemoryFile(activeDir(global), makeMemory("mem-glob0001", "Shared", "Global body"));
+            await writeMemoryFile(activeDir(project), makeMemory("mem-proj0001", "Local", "Project body"));
+            await writeMemoryFile(activeDir(project), makeMemory("mem-skip0001", "Other", "Unselected private fixture"));
+            const requests = [
+                { ids: ["global:mem-glob0001", "project:mem-proj0001"], cwd: project },
+                { query: "Other", cwd: project },
+                { cwd: project },
+                { ids: ["mem-skip0001"], scope: "project" },
+            ].map((args, id) => JSON.stringify({
+                jsonrpc: "2.0", id, method: "tools/call", params: { name: "memory_read", arguments: args },
+            }));
+            const run = spawnSync(process.execPath, [fileURLToPath(new URL("./mcp.js", import.meta.url))], {
+                cwd: root, input: requests.join("\n") + "\n", encoding: "utf8", timeout: 10000,
+                env: { HOME: root, PATH: process.env.PATH, GIT_ALLOW_PROTOCOL: "file", OPENCODE_MEMORY_GLOBAL_PATH: global },
+            });
+            assert.equal(run.status, 0);
+            assert.equal(run.stderr, "");
+            assert.ok(!run.stdout.includes("Unselected private fixture"));
+            const replies = run.stdout.trim().split("\n").map(line => callResultText(JSON.parse(line)));
+            assert.deepEqual(replies.map(r => r.isError), [false, true, true, true]);
+            assert.match(replies[0].text, /Global body/);
+            assert.match(replies[0].text, /Project body/);
+            for (const reply of replies.slice(1))
+                assert.doesNotMatch(reply.text, /### \[/);
+        }
+        finally {
+            await fs.rm(root, { recursive: true, force: true });
+        }
+    });
+    it("publishes an exact-only schema and blocks invalid calls before workspace resolution", async () => {
+        const listing = await handleMcpMessage({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+        const { tools } = listing.result;
+        assert.deepEqual(tools[0].inputSchema.required, ["ids"]);
+        assert.ok(!("query" in tools[0].inputSchema.properties));
+        let resolutions = 0;
+        const ids = ["mem-aaaa0001"];
+        for (const args of [{}, { query: "a" }, { query: "a", ids }, { scope: "global" }, { include_retired: true },
+            { ids, include_pending: true }, { ids: [...ids, "*"] }, { ids: ["project:mem-aaaa0001"] },
+            { ids, scope: "unexpected" }, { ids: ["mem-short"] }, { ids, include_retired: "false" }]) {
+            const result = await handleMcpMessage({
+                jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "memory_read", arguments: args },
+            }, { resolveStoresLocal: async () => { resolutions++; throw new Error("unexpected resolution"); } });
+            assert.equal(callResultText(result).isError, true);
+        }
+        assert.equal(resolutions, 0);
+    });
+    it("reads by ID, isolates multi-workspace cwd, and omits staged/write hints", async () => {
         const tmp = await makeTempDir("agy-mcp-multi-");
         try {
             const globalRoot = path.join(tmp, "global");
@@ -114,12 +166,24 @@ describe("MCP memory_read", () => {
             assert.match(byIdRes.text, /Body specific to repo A\./);
             assert.ok(!byIdRes.text.includes("Body specific to repo B."));
             assert.ok(!byIdRes.text.includes("Unmerged draft"));
+            const precise = await handleMcpMessage({
+                jsonrpc: "2.0", id: 15, method: "tools/call",
+                params: { name: "memory_read", arguments: {
+                        ids: ["project:mem-repoa001", "global:mem-glob0001", "global:mem-stag0001", "global:mem-retd0001"],
+                        cwd: repoA,
+                    } },
+            }, deps);
+            const batch = callResultText(precise);
+            assert.equal(batch.isError, false);
+            assert.match(batch.text, /Always use port 8118/);
+            assert.match(batch.text, /Body specific to repo A/);
+            assert.doesNotMatch(batch.text, /Unmerged draft|Legacy port|Must not appear/);
             // 2) Same MCP server process switches to repoB via cwd
             const forB = await handleMcpMessage({
                 jsonrpc: "2.0",
                 id: 11,
                 method: "tools/call",
-                params: { name: "memory_read", arguments: { scope: "project", cwd: repoB } },
+                params: { name: "memory_read", arguments: { ids: ["mem-repob001"], scope: "project", cwd: repoB } },
             }, deps);
             const forBRes = callResultText(forB);
             assert.equal(forBRes.isError, false);
@@ -131,11 +195,11 @@ describe("MCP memory_read", () => {
                 jsonrpc: "2.0",
                 id: 12,
                 method: "tools/call",
-                params: { name: "memory_read", arguments: { scope: "project" } },
+                params: { name: "memory_read", arguments: { ids: ["mem-repob001"], scope: "project" } },
             }, deps);
             const missingCwdRes = callResultText(missingCwd);
             assert.equal(missingCwdRes.isError, true);
-            assert.match(missingCwdRes.text, /'cwd'/);
+            assert.match(missingCwdRes.text, /cwd/);
             // 4) Invalid/unknown ID reports clean not-found message without memory_propose hint
             const unknownId = await handleMcpMessage({
                 jsonrpc: "2.0",
@@ -145,14 +209,14 @@ describe("MCP memory_read", () => {
             }, deps);
             const unknownIdRes = callResultText(unknownId);
             assert.equal(unknownIdRes.isError, false);
-            assert.match(unknownIdRes.text, /No memories found for ID: mem-nope0000/);
+            assert.match(unknownIdRes.text, /未找到记忆：mem-nope0000/);
             assert.ok(!unknownIdRes.text.includes("memory_propose"));
             // 5) include_retired includes retired memories only when requested
             const withRetired = await handleMcpMessage({
                 jsonrpc: "2.0",
                 id: 14,
                 method: "tools/call",
-                params: { name: "memory_read", arguments: { scope: "global", query: "7890", include_retired: true } },
+                params: { name: "memory_read", arguments: { scope: "global", ids: ["mem-retd0001"], include_retired: true } },
             }, deps);
             const withRetiredRes = callResultText(withRetired);
             assert.equal(withRetiredRes.isError, false);
@@ -194,7 +258,7 @@ describe("MCP memory_read", () => {
                 jsonrpc: "2.0",
                 id: 20,
                 method: "tools/call",
-                params: { name: "memory_read", arguments: { scope: "project", cwd: repo } },
+                params: { name: "memory_read", arguments: { scope: "project", ids: ["mem-comm0001", "mem-unco0001"], cwd: repo } },
             }, deps);
             const { text, isError } = callResultText(res);
             assert.equal(isError, false);
@@ -232,10 +296,10 @@ describe("MCP memory_read", () => {
                 jsonrpc: "2.0",
                 id: 32,
                 method: "tools/call",
-                params: { name: "memory_read", arguments: { scope: "global" } },
+                params: { name: "memory_read", arguments: { scope: "global", ids: ["mem-gb000001"] } },
             }, deps);
             const unavailRes = callResultText(unavail);
-            assert.equal(unavailRes.isError, false);
+            assert.equal(unavailRes.isError, true);
             assert.match(unavailRes.text, /Global store: unavailable\./);
             assert.ok(!unavailRes.text.includes("Propose with scope"), "read-only note must not mention proposing");
             assert.ok(!unavailRes.text.includes("memory_propose"), "read-only note must not mention memory_propose");
@@ -278,7 +342,7 @@ describe("MCP memory_read", () => {
                     jsonrpc: "2.0",
                     id: 40,
                     method: "tools/call",
-                    params: { name: "memory_read", arguments: { cwd: projectDir } },
+                    params: { name: "memory_read", arguments: { ids: ["global:mem-gb000001", "project:mem-pb000001"], cwd: projectDir } },
                 }, deps);
                 const bothRes = callResultText(both);
                 assert.equal(bothRes.isError, false);
@@ -289,11 +353,11 @@ describe("MCP memory_read", () => {
                     jsonrpc: "2.0",
                     id: 41,
                     method: "tools/call",
-                    params: { name: "memory_read", arguments: { scope: "global" } },
+                    params: { name: "memory_read", arguments: { scope: "global", ids: ["mem-gb000001"] } },
                 }, deps);
                 const globalOnlyRes = callResultText(globalOnly);
                 assert.equal(globalOnlyRes.isError, true);
-                assert.match(globalOnlyRes.text, /global memory store is busy/i);
+                assert.match(globalOnlyRes.text, /Global store: busy/);
             });
         }
         finally {

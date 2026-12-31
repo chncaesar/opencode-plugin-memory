@@ -2,7 +2,7 @@ import { DEFAULT_CONFIG } from "./types.js";
 import { createMemoryTools } from "./tools.js";
 import { buildSystemPrompt, loadPromptBlock } from "./summary.js";
 import { listStagedProposals } from "./storage.js";
-import { availableStores, DEFER_ORDER, resolveStores, withStoreAccess } from "./stores.js";
+import { availableStores, DEFER_ORDER, INTERACTIVE_LOCK_WAIT_MS, resolveStores, withStoreAccess } from "./stores.js";
 import { createLogger } from "./logging.js";
 import { hasLegacyMemorySource, migrateProjectMemory } from "./migrate.js";
 import { auditWarning, AuditBusyError, createAuditScheduler, createHttpModelCall, createSdkModelCall, formatAuditUsage, serializeModelCall, } from "./audit.js";
@@ -128,11 +128,6 @@ export function resolveAuditCall(config, hostCall, logger) {
             : hostCall;
     return serializeModelCall(call);
 }
-/**
- * Lease wait cap for per-turn system-prompt injection. A slow background
- * refresh must not stall the user's message for the full 10s tool lease.
- */
-const PROMPT_LOCK_WAIT_MS = 200;
 /** In-flight background refreshes keyed by directory, preventing pile-ups across rapid turns. */
 const backgroundRefreshes = new Set();
 /**
@@ -190,7 +185,7 @@ async function injectMemoryBlock(directory, config, logger) {
                 await logger.error("index", `${problem.code} ${problem.file}`);
         }, {
             ...(legacyDeferred ? { legacyImportDeferred: true } : {}),
-            lockWaitMs: PROMPT_LOCK_WAIT_MS,
+            lockWaitMs: INTERACTIVE_LOCK_WAIT_MS,
         });
         const storeNoticeGroups = await Promise.all(availableStores(stores).map(async (store) => {
             const [warning, publishFailed, pending] = await Promise.all([
@@ -436,7 +431,7 @@ export async function setup(ctx) {
             editor.add({
                 name,
                 description: def.description,
-                input: tool.schema.object(def.args),
+                input: name === "memory_read" ? tool.schema.object(def.args).strict() : tool.schema.object(def.args),
                 options: { codemode: false },
                 execute: async (args) => {
                     const res = await def.execute(args, { directory });

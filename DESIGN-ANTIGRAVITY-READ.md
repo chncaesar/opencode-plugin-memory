@@ -37,7 +37,7 @@ The integration adds two thin standalone entrypoints inside `@chncaesar/opencode
   - Acquires the existing cross-process store access lease when reading the managed project worktree so reads remain safe alongside concurrent OpenCode sessions or background refreshes.
   - Builds the `[mem-XXXX] Title` index for both stores using the existing character budget and project-share guarantees.
 - **Read-only prompt framing**:
-  - Uses a dedicated read-only prompt header tailored for Antigravity: states that the listed entries are PR-approved active memories from the global and project stores, and instructs the agent to call the `memory_read` MCP tool when a memory's full body is needed.
+  - Uses a dedicated read-only prompt header tailored for Antigravity: states that the listed entries are PR-approved active memories from the global and project stores, and shares the title selection and full-body reading policy with OpenCode.
   - Deliberately omits OpenCode-specific write instructions (`memory_propose`, `memory_retire`, staging workflow) so the model does not attempt to call unavailable tools.
 - **Output**: Writes the Antigravity hook JSON response (`injectSteps` containing a single `systemMessage`) to `stdout` and exits immediately. If neither store has active memories (or both are unavailable), outputs an empty JSON object.
 - **Asynchronous background refresh**:
@@ -49,7 +49,7 @@ The integration adds two thin standalone entrypoints inside `@chncaesar/opencode
 - **Invocation**: Configured globally in `~/.gemini/config/mcp_config.json` as a local Stdio MCP server.
 - **Protocol**: Speaks MCP over `stdin`/`stdout` (keeping all logs off `stdout` or routed to `.memory/plugin.log` / `stderr`).
 - **Exposed Tool**: `memory_read` (read-only).
-  - Accepts target memory identifier(s) or listing parameters, optional `scope` (`global` or `project`), and workspace path (`cwd`) when needed to locate the managed project store for the active repository.
+  - Requires [exact memory selections](docs/reference.md) and the active workspace path for project entries.
   - Delegates directly to the existing `memory_read` core logic and `withStoreAccess` lease mechanism.
 - **Why MCP for `memory_read`**:
   - The managed project sparse worktree and global memory clone live outside the active project workspace. Exposing `memory_read` via MCP avoids workspace sandbox file-read prompts, enforces the plugin's exact store access boundary and cross-process locking, and gives Antigravity the same lazy-loading ergonomics as OpenCode.
@@ -75,6 +75,6 @@ The integration adds two thin standalone entrypoints inside `@chncaesar/opencode
   - Hook `stdin` → `stdout` contract: valid workspace with active global + project memories, empty stores, missing global store, unreadable store, malformed `stdin`.
   - Non-blocking behavior: verify hook returns immediately without awaiting slow Git fetches and spawns background refresh with detached semantics.
   - Prompt framing: verify read-only header references `memory_read` and does not include `memory_propose` / write-policy instructions.
-  - MCP `memory_read`: verify reading by ID and listing from both global store and managed project sparse worktree across multiple workspace paths, plus invalid ID / missing store error handling.
+  - MCP `memory_read`: verify mixed exact selections from both global store and managed project sparse worktree across multiple workspace paths, plus invalid ID / missing store error handling.
 - **End-to-end smoke check**:
   - Wire `~/.gemini/config/hooks.json` and `~/.gemini/config/mcp_config.json` locally against `dist/hook.js` and `dist/mcp.js`, open a new Antigravity session in a repository with `memory/active/`, confirm index injection at startup, and confirm `memory_read` retrieves full content from both stores.

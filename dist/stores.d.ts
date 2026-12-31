@@ -1,6 +1,8 @@
 import type { PluginConfig, Scope } from "./types.js";
 import { StoreAccessError, type GlobalStoreOptions, type ProjectStoreAccess, type ProjectStoreOptions, type ProjectStoreProblem, type StoreAccessOptions } from "./projectStore.js";
 export { StoreAccessError, type StoreAccessOptions };
+/** Interactive prompts and exact reads share a short lease wait during background refresh. */
+export declare const INTERACTIVE_LOCK_WAIT_MS = 200;
 /** OpenCode's interactive startup and tools must not wait for history indexing. */
 export declare const DEFER_ORDER: {
     readonly project: {
