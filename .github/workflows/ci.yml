@@ -23,7 +23,17 @@ jobs:
           node-version: '22'
       - run: npm ci
       - run: npm run typecheck
-      - run: npm install --global opencode-ai@2.5.1
+      - name: Install OpenCode 2.5.1
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --location --silent --show-error --retry 2 \
+            https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64.tar.gz \
+            --output opencode-linux-x64.tar.gz
+          printf '%s  %s\n' 44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def opencode-linux-x64.tar.gz | sha256sum --check
+          mkdir -p opencode-bin
+          tar -xzf opencode-linux-x64.tar.gz -C opencode-bin
+          test "$(opencode-bin/opencode --version)" = "opencode v2.5.1"
+          printf '%s\n' "$RUNNER_TEMP/opencode-bin" >> "$GITHUB_PATH"
       - run: npm test
       - uses: actions/upload-artifact@v4
         if: always()
