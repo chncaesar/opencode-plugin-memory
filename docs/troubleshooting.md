@@ -5,20 +5,39 @@ parent: Reference
 nav_order: 2
 ---
 
-**The agent proposed a memory, but a later session cannot see it.** Check that its pull request was merged into the repository's default branch. A staged proposal or an open pull request is not an active memory. Project memories refresh automatically from the remote default branch into the plugin-managed project store; global memories fast-forward automatically in `globalMemoryPath` when the clone is on its default branch with no local tracked edits.
+## A merged memory was missed
 
-**A proposal did not produce a pull request.** Confirm the repository has an `origin` remote, your account can push to it, and GitHub CLI is installed and authenticated. The bot reports failures and retains failed proposals for retry.
+1. **Check approval and location.** Confirm the pull request was merged into the correct repository’s default branch. A draft or open pull request is still pending. Check that you are working in the right project.
+2. **Check the refresh.** Allow time for the [automatic refresh]({{ '/later-sessions.html' | relative_url }}). For a global memory, verify that the clone is on its default branch, has no tracked changes and can fast-forward. In Antigravity, start a new session after refresh.
+3. **Check whether the title is visible.** In OpenCode, ask for an overview of active memories. If a section is incomplete, the overview can show more titles when permitted. You can also [increase the title budget]({{ '/configure.html' | relative_url }}) in OpenCode or adjust the [Antigravity settings]({{ '/antigravity.html' | relative_url }}#optional-settings). Neither host automatically loads another page of titles.
+4. **Check what the title tells the assistant.** Ask it to read the specific entry and explain which rule applies. If the title says “Inventory notes” but the body explains how to group returns, [propose a clearer title]({{ '/propose.html' | relative_url }}#choose-a-title-you-can-find-later).
+5. **Check the answer against the rule.** If the assistant read the right entry and still used the wrong warehouse, point out the conflicting instruction. If you recently changed the rule, [check for old conversation context]({{ '/update-retire.html' | relative_url }}#if-an-open-conversation-still-uses-the-old-rule).
 
-**The bot says nothing is staged, although the agent proposed something.** You are most likely running an old copy of the bot, which looks for proposals inside your project folder instead of the isolated project store. Use the `npx` form on the [install page]({% link install.md %}#install-the-bot-optional), or [upgrade the bot]({% link install.md %}#upgrading) so it matches the plugin's version.
+## Global memory is unavailable
 
-**I upgraded the plugin, and the bot still behaves like the old version.** They are two separate installations: the plugin is the copy OpenCode loads from its own cache, while the bot is a global install whose only job is to put `opencode-memory-bot` on your `PATH` — upgrading the plugin never touches it. Upgrade both, in that order, as described in [Upgrading]({% link install.md %}#upgrading); or use the `npx` form, which always resolves the current version.
+Check that `globalMemoryEnabled` is enabled and `globalMemoryPath` points to your private clone. Existing global proposals stay there. Before proposing another memory, [check which repository will receive it]({{ '/global-store.html' | relative_url }}#check-where-a-proposal-will-go).
 
-**The audit reports a missing API key.** Check the configured provider, environment variable or key file, and restart OpenCode after updating configuration. A partially configured provider does not fall back silently.
+## A proposal has no pull request
 
-**A later session sees only some of my memories, or says global memory is not configured.** A missing global clone degrades to project-only memory instead of failing. Check that `globalMemoryPath` exists and is a clone of your private memory repository; proposals already staged in the global store stay there. If both stores have entries but one section is truncated, raise `maxSummaryChars` — the two sections share it.
+Confirm that the repository has an `origin` remote, your account can push to it, and GitHub CLI is installed and authenticated. The bot retains failed proposals for [a later retry]({{ '/publish.html' | relative_url }}).
 
-**The audit fails on a large memory collection.** Check that the audit model works and supports the request size. Reduce `auditBatchChars` if its context window is smaller than the default assumes. Batching limits the size of individual requests but may miss cross-batch relationships.
+If the bot reports nothing staged, an older installation may be checking the working folder. [Upgrade the bot]({{ '/install.html' | relative_url }}#upgrading) to match the plugin, or use the [one-time command]({{ '/install.html' | relative_url }}#install-the-bot-optional).
 
-**I want to inspect or change memories directly.** Ask the agent to read or review them, or inspect the Markdown files in the store. Because project memories are read from the plugin-managed checkout rather than your working branch, your project checkout will show new files only after you pull normally. For changes that should become shared knowledge, use the proposal and pull-request workflow so the review boundary remains clear.
+## A custom reader stopped working after upgrading
 
-**Antigravity does not show project memories on the first session in a repository.** The session-start hook never blocks on network Git fetches. On the first session in a repository that has not been initialized yet, the hook starts a background refresh and proceeds immediately; project memories become available once that refresh completes (for later `memory_read` calls and the next session). If global memories are also missing, verify that `opencode-memory-hook` and `opencode-memory-mcp` are on your `PATH` and check [Use memories in Antigravity]({% link antigravity.md %}).
+Version 0.10.0 requires exact memory IDs. If your script still asks for a keyword search or all entries, follow the [migration steps]({{ '/reference.html' | relative_url }}#migrating-a-custom-instruction-or-script). Check that the host has restarted with the new plugin before using the new arguments.
+
+## A background audit fails
+
+- **Missing API key.** Check the configured provider, environment variable or key file. Restart OpenCode after updating the configuration. A partially configured provider blocks the audit.
+- **Large collection.** Check that the model can accept the request size. Reduce `auditBatchChars` if necessary. Smaller batches can miss relationships between entries in different batches.
+
+## I want to inspect or change memories directly
+
+Ask OpenCode for a memory overview or inspect the [stored files]({{ '/where-information-lives.html' | relative_url }}). Your working branch shows new project files after you pull them. Use a proposal and a pull request for changes you want to share.
+
+## Antigravity cannot see the expected memories
+
+For a new repository, the first session may start before the project store is ready. Allow the background refresh to finish, then open a new session.
+
+If settings changed after an upgrade, check both `opencode-memory` entries for the correct paths and overrides. Follow the [Antigravity upgrade instructions]({{ '/antigravity.html' | relative_url }}#upgrading) to restore your settings.

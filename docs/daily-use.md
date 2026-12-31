@@ -5,6 +5,6 @@ nav_order: 3
 has_children: true
 ---
 
-Tell the agent what is worth remembering. It proposes the memory and opens a proposal pull request, reminded by the plugin whenever one is still waiting. You review and merge that proposal, then rely on the merged entry in later sessions.
+Tell the agent what you want it to remember. It stages a proposal and opens a pull request. Review the wording and the destination repository before you merge.
 
-Syncing remains a separate manual step.
+After a merge, the plugin refreshes its own copy automatically. You can keep working on your current branch. Pull the changes yourself only if you want the merged files in your working copy. See [when the new memory becomes available]({{ '/later-sessions.html' | relative_url }}).

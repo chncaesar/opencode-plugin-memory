@@ -5,42 +5,34 @@ parent: Getting started
 nav_order: 5
 ---
 
-If you also use Google Antigravity, you can read the exact same PR-approved memories there — both your global store and each repository's project store — without duplicating files or changing how OpenCode manages them.
-
-Antigravity integration is **read-only**. Antigravity can see active memory titles at session start and load full memory bodies on demand, but it cannot propose, update, retire, or publish memories. Continue using OpenCode (or a normal Git pull request) whenever you want to add or change a memory.
+Antigravity can read the same approved global and project memories as OpenCode. Use OpenCode to propose, update, retire or publish memories. Antigravity only reads them.
 
 ## Set up Antigravity (one-time)
 
-1. Install the package globally so the setup command is available in your terminal:
+If you have already run setup, follow [Upgrading](#upgrading) to keep your custom settings.
 
-```bash
-npm install -g @chncaesar/opencode-plugin-memory@latest
-```
-
-2. Run the setup command:
-
-```bash
-opencode-memory-setup antigravity
-```
-
+1. Install the package globally with `npm install -g @chncaesar/opencode-plugin-memory@latest`.
+2. Run `opencode-memory-setup antigravity` for the defaults. For a custom store, add `--env OPENCODE_MEMORY_GLOBAL_PATH=/your/path`. Repeat `--env` for each additional [setting](#optional-settings).
 3. Fully quit and reopen Antigravity, then start a new session.
 
-The command adds an `opencode-memory` entry to `~/.gemini/config/hooks.json` (the session-start index) and to `~/.gemini/config/mcp_config.json` (on-demand reading of full memories). It leaves every other entry in those files untouched and saves the previous file as `.bak` before changing it. Running it again is safe.
+Setup writes an `opencode-memory` entry in each of two files.
 
-Use `--dry-run` to see what would change without writing anything. If you moved the global store, add `--env OPENCODE_MEMORY_GLOBAL_PATH=/your/path` (repeat `--env` for other [optional settings](#optional-settings)).
+- `~/.gemini/config/hooks.json` loads the title directory at startup.
+- `~/.gemini/config/mcp_config.json` lets the assistant read selected memories.
 
-The command writes the full path of the `node` that runs it and of the installed package, because Antigravity opened from the Dock or a launcher does not see your terminal's `PATH` and cannot find bare command names such as `opencode-memory-hook`. If you switch Node versions (for example with nvm) or reinstall the package, run the command again.
+Add `--dry-run` to see which files would change. Setup backs up existing files before changing them, using a `.bak` suffix or a timestamped variant. It leaves other integrations alone.
+
+Setup records the full paths to Node and the installed package so the desktop app can find them. If you switch Node versions or reinstall the package, follow the [upgrade steps](#upgrading) to refresh those paths.
 
 ## What happens automatically
 
-- **Instant index at session start**: When a new Antigravity session opens, the hook reads your local global store and the current repository's managed project store and injects only active memory IDs and titles. Startup never waits for remote Git fetches.
-- **Background refresh**: After emitting the index, the hook triggers a background refresh (throttled across concurrent windows) so newly merged pull requests appear in later reads and future sessions.
-- **On-demand full reading**: The startup instructions ask Antigravity to fetch relevant entries together using [exact IDs]({% link reference.md %}). Project reads require the current workspace path. Keyword and unfiltered reads are no longer available. The startup index remains a snapshot. Start a new session after a refresh to see newly added titles.
-- **Graceful degradation**: If a repository is opened for the first time (before its managed project store is ready) or one store is busy refreshing, startup still proceeds immediately and the other store remains readable.
+- **At startup**, Antigravity reads the active titles and IDs already available on this machine. The session can start even if a store is unavailable.
+- **In the background**, the plugin checks for merged changes. On a first visit to a repository, project memory titles may be missing until the refresh finishes. Start a new session afterwards to see them.
+- **When you ask a question**, the assistant can fetch relevant entries together using [exact IDs]({{ '/reference.html' | relative_url }}#reading-selected-memories). Project reads require the current workspace path. Keyword and unfiltered reads are no longer available.
 
 ## Optional settings
 
-Both commands use the same defaults as OpenCode (see [Configure]({% link configure.md %})). If you changed defaults in OpenCode — for example, a custom global store location — pass the matching environment variables in your hook or MCP server configuration:
+Antigravity uses the same defaults as [OpenCode]({{ '/configure.html' | relative_url }}). It does not inherit changes you make in OpenCode. Pass each setting to setup with `--env` so the startup hook and the read tool use the same stores.
 
 | Environment variable | Default | Purpose |
 | --- | --- | --- |
@@ -50,20 +42,30 @@ Both commands use the same defaults as OpenCode (see [Configure]({% link configu
 | `OPENCODE_MEMORY_GLOBAL_INDEX_SHARE` | `0.7` | Share of the index budget the global store may use (the project store keeps at least the remainder). |
 | `OPENCODE_MEMORY_ENABLE_LOG` | `true` | Set to `false` to disable operation logging. |
 
-## What Antigravity does not see or do
+## Read-only access
 
-- **No unmerged drafts**: Staged proposals and open pull requests are never shown in Antigravity. Only merged active memories (and retired memories when explicitly requested) are returned.
-- **No working-tree edits**: Project memories always come from the plugin-managed checkout of the remote default branch, never from uncommitted files in your working directory.
-- **No write tools**: Antigravity does not expose `memory_propose`, `memory_update`, `memory_delete`, or `memory_publish`, and does not run background semantic audits.
+Antigravity cannot see pending proposals. It reads active memories by default and can fetch retired entries for an explicit history check. In Git repositories it reads the plugin’s separate checkout of the remote default branch. Local edits on your branch stay out of the directory.
+
+Antigravity does not run background audits.
 
 ## Upgrading
 
-Because the hook and the MCP server come from the global npm install, upgrade them with the same command you use for the bot, then run setup again and restart Antigravity:
+**Keep your custom settings when you upgrade.** Running setup without your previous `--env` options drops those overrides. For example, if you previously disabled global memory, setup with no options can make it available again.
+
+1. Before upgrading, check the `opencode-memory` entries in both configuration files above. Save the settings you want to keep, including a custom store location, a disabled store or a larger title budget.
+2. Update the global package with `npm install -g @chncaesar/opencode-plugin-memory@latest`.
+3. Run setup again with **all** your saved options. If you use defaults, run `opencode-memory-setup antigravity`. The example below shows a custom setup.
+4. Check both entries, fully quit and reopen Antigravity, then start a new session.
+
+For example, if you previously disabled global memory and set a 15,000-character title budget, use this command in step 3.
 
 ```bash
-npm install -g @chncaesar/opencode-plugin-memory@latest
-opencode-memory-setup antigravity
+opencode-memory-setup antigravity \
+  --env OPENCODE_MEMORY_GLOBAL_ENABLED=false \
+  --env OPENCODE_MEMORY_MAX_SUMMARY_CHARS=15000
 ```
+
+If you already ran setup without your options, check the backups for the previous values and repeat steps 3 and 4. Keep any unrelated changes in the current files.
 
 ## Known limitations
 

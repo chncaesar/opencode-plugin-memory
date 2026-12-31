@@ -5,14 +5,18 @@ parent: Getting started
 nav_order: 4
 ---
 
-Global memory is optional but recommended: without it, knowledge learned in one checkout never reaches another, and every proposal opens a pull request in whichever repository you happen to be working in.
+A global store lets you reuse preferences and lessons across different repositories. Project rules already travel with their project repository.
 
 1. Create a **private** repository for your own memories.
-2. Clone it to `globalMemoryPath` (default `~/.local/share/opencode/memory`). It is a working copy of that repository, so keep it outside any project directory.
-3. Give it the same layout as a project store: `memory/active/`, `memory/retired/`, and a `.gitignore` containing `.memory/` — that folder holds local staging, the bot lock and the log, which must never be committed.
+2. Clone it to `globalMemoryPath` (default `~/.local/share/opencode/memory`). Keep the clone outside any project directory.
+3. Use the same layout as a project store. Keep approved entries in `memory/active/` and history in `memory/retired/`. Add `.memory/` to `.gitignore` so local proposals, locks and logs stay off GitHub.
 
-If the folder is missing, nothing breaks: the plugin says so in the prompt and writes proposals to the project store instead. A clone can be added at any time; the next session picks it up without a restart.
+## Check where a proposal will go
 
-Proposals default to the global store once that clone exists. Use `scope: "project"` when the rule would be wrong, or pointless, in a different repository — its architecture, module names, business definitions, or a convention its contributors must follow. Everything else (tool and API behaviour, infrastructure, personal preferences, review rules) is global.
+By default, new proposals go to the global store when it is available. Choose the project store for rules that depend on that repository, such as its inventory reporting conventions. You can [change the default]({{ '/configure.html' | relative_url }}) in OpenCode.
 
-The two indexes share one character budget. The global store may use up to `globalIndexShare` of it, while the project store keeps at least the remainder reserved; budget one side does not need is available to the other. A truncated section reports how many titles are visible. See [reading selected memories]({% link reference.md %}) for options when titles are missing.
+**If the global store is missing or disabled**, a proposal with no store specified defaults to the project store when available. A proposal explicitly addressed to the missing global store fails. Before saving a personal preference, check that your private store is available. Otherwise the proposal could appear in a project pull request.
+
+## When the directory fills up
+
+The global and project directories share a character budget. The plugin reserves space for project titles and shares unused space between stores. A shortened section reports how many titles are visible. See [reading selected memories]({{ '/reference.html' | relative_url }}#reading-selected-memories) for ways to find an omitted entry.

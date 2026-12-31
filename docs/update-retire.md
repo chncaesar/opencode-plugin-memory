@@ -5,8 +5,16 @@ parent: Maintenance
 nav_order: 1
 ---
 
-When a project convention changes, tell the agent what changed and ask it to update the old memory. An update stages a replacement that supersedes the old entry; it does not modify active memory immediately. The replacement stays in the store that holds the original — a proposal that targets an entry in the other store is refused with instructions — so updating never moves knowledge between stores.
+When a convention changes, tell the agent what changed and ask it to update the old memory. The agent proposes a replacement in the same store. To stop using a rule without replacing it, ask the agent to retire it.
 
-When a memory is wrong or no longer useful, ask the agent to retire it. That, too, is a proposal. Review and merge its pull request to make the change active. Retired entries are kept in the repository for history rather than silently erased.
+Review and merge the pull request. Once the store refreshes, the old entry leaves the active directory. The repository keeps a copy in its history.
 
-Ask the agent to review the memory collection when you want an overview of active, pending, or aging entries. Age is informational: a memory is not retired merely because it is old.
+## If an open conversation still uses the old rule
+
+An earlier answer or memory read can remain in the conversation after a replacement or retirement. For example, changing which warehouse handles returns leaves the old warehouse name in the previous messages. Start a new session after the refresh and ask the assistant to check the current rule before relying on it.
+
+Retiring a memory does not erase earlier conversations or copies already sent to a model provider.
+
+## Review the collection
+
+Ask OpenCode for an overview of active, pending or aging entries. Age alone never retires a memory.

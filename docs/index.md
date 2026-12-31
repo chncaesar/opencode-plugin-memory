@@ -4,19 +4,26 @@ layout: default
 nav_order: 1
 ---
 
-Give OpenCode a way to remember useful knowledge across sessions — your own knowledge, which follows you into every repository, and knowledge that belongs to one repository — without letting an agent silently turn its own conclusions into shared rules.
+OpenCode can reuse project rules and personal preferences across sessions. You decide which memories become active by reviewing and merging pull requests.
 
-Memory has two stores. **Global** memory is one private repository of yours, cloned on this machine and injected into every session. **Project** memory is committed in a repository's own `memory/` folder and read through a separate plugin-managed checkout that refreshes from the remote default branch without touching your working directory. In both cases an agent proposes an entry, a local bot opens a pull request, and a person reviews and merges it; only merged entries are active. Everything is Markdown in Git; no vector database or hosted memory service is required.
+## How a memory helps
 
-## Merge is the only approval
+Suppose your team records which warehouse to use for shipments and returns. Later you ask, “Break down last month’s returns by warehouse.” The assistant sees a directory of active titles and IDs. It can select the warehouse rule and read its full text before grouping returns by the receiving warehouse. You can ask in your own words.
 
-The agent never writes shared truth. It can only drop a proposal file into a machine-local, git-ignored staging folder inside the target store, and a memory is not valid until a human merges the pull request. Proposed, wrong or harmful content therefore never silently becomes shared truth.
+When several rules apply, the assistant can read them together. A clear title helps it find the right entry. See [how the assistant selects memories]({{ '/reference.html' | relative_url }}#reading-selected-memories).
+
+## Where memories live
+
+- **Project memory** holds rules specific to one repository. The plugin reads a separate checkout so your working files stay untouched.
+- **Global memory** is an optional private repository for knowledge you want to reuse across projects.
+
+Both stores use Markdown in Git. The agent stages a proposal locally and opens a pull request for review. Only a merge makes it active.
 
 ## Where to start
 
-- [Install the plugin]({% link install.md %}), then [configure it]({% link configure.md %}) if the defaults do not suit you.
-- [Set up a global store]({% link global-store.md %}) if you want knowledge to follow you across repositories. It is optional.
-- [Use memories in Antigravity]({% link antigravity.md %}) if you also want Antigravity sessions to read your PR-approved memories (optional, read-only).
-- [Tell the agent what is worth remembering]({% link propose.md %}). It proposes the memory and opens the pull request; you only [review and merge it]({% link publish.md %}).
+- [Install the plugin]({{ '/install.html' | relative_url }}) and [configure it]({{ '/configure.html' | relative_url }}). Before using private material, check [what the background audit sends to your model]({{ '/audit.html' | relative_url }}).
+- [Set up a global store]({{ '/global-store.html' | relative_url }}) to reuse preferences across projects.
+- [Use memories in Antigravity]({{ '/antigravity.html' | relative_url }}) for read-only access.
+- [Propose a memory]({{ '/propose.html' | relative_url }}), then [review and merge it]({{ '/publish.html' | relative_url }}).
 
-This guide covers version 0.10.0. See [how the assistant selects memories and how to upgrade custom readers]({% link reference.md %}).
+This guide covers version 0.10.0. If you use custom instructions or scripts, see [how to upgrade your reader]({{ '/reference.html' | relative_url }}#migrating-a-custom-instruction-or-script).
